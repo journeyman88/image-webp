@@ -2,10 +2,28 @@ use std::io::{self, Write};
 
 use crate::{ColorType, EncodingError};
 use backward_refs::{tokenize_runs, Segment};
-use huffman::{write_huffman_tree, write_single_entry_huffman_tree};
+use cross_color::{apply_cross_color_transform, Multipliers};
+use huffman::write_huffman_tree;
+use predictor::apply_predictor_transform;
 
 mod backward_refs;
+mod cross_color;
+mod entropy;
 mod huffman;
+mod predictor;
+
+/// Size of the blocks of the predictor transform, in bits: each block of
+/// `1 << PREDICTOR_BITS` by `1 << PREDICTOR_BITS` pixels has its own predictor.
+///
+/// Measured on the test images, with `CROSS_COLOR_BITS` at 3: 2 is about 0.3%
+/// smaller than 3 and 0.7% smaller than 4, for about 5% more encoding time
+/// per step.
+const PREDICTOR_BITS: u8 = 2;
+/// Size of the blocks of the color transform, in bits.
+///
+/// Measured on the test images: 3 is about 0.2% smaller than 2, 1.4% smaller
+/// than 4 and 2.5% smaller than 5.
+const CROSS_COLOR_BITS: u8 = 3;
 
 struct BitWriter<W> {
     writer: W,
@@ -275,28 +293,6 @@ pub(crate) fn encode_frame_lossless<W: Write>(
         w.write_bits(u64::from(is_alpha), 1)?; // alpha used
         w.write_bits(0x0, 3)?; // version
     }
-    // subtract green transform
-    w.write_bits(0b101, 3)?;
-
-    // predictor transform
-    if params.use_predictor_transform {
-        w.write_bits(0b111001, 6)?;
-        w.write_bits(0x0, 1)?; // no color cache
-        write_single_entry_huffman_tree(w, 2)?;
-        for _ in 0..4 {
-            write_single_entry_huffman_tree(w, 0)?;
-        }
-    }
-
-    // transforms done
-    w.write_bits(0x0, 1)?;
-
-    // color cache
-    w.write_bits(0x0, 1)?;
-
-    // meta-huffman codes
-    w.write_bits(0x0, 1)?;
-
     // expand to ARGB (alpha in the most significant byte)
     let mut argb: Vec<u32> = match color {
         ColorType::L8 => data
@@ -316,31 +312,60 @@ pub(crate) fn encode_frame_lossless<W: Write>(
             .map(|p| u32::from_be_bytes([p[3], p[0], p[1], p[2]]))
             .collect(),
     };
+    let width = width as usize;
 
-    // compute subtract green transform
+    // Transforms are written in the order the encoder applies them; the
+    // decoder undoes them in reverse.
+
+    // subtract green transform
+    w.write_bits(0b101, 3)?;
     for pixel in &mut argb {
         *pixel = subtract_green(*pixel);
     }
 
-    // compute predictor transform
+    // predictor transform
     if params.use_predictor_transform {
-        let width = width as usize;
-        for y in (1..height as usize).rev() {
-            let (prev, current) = argb[(y - 1) * width..][..width * 2].split_at_mut(width);
-            for (c, &p) in current.iter_mut().zip(prev.iter()) {
-                *c = sub_pixels(*c, p);
-            }
-        }
-        for i in (1..width).rev() {
-            argb[i] = sub_pixels(argb[i], argb[i - 1]);
-        }
-        argb[0] = sub_pixels(argb[0], 0xff00_0000);
+        let modes = apply_predictor_transform(&mut argb, width, PREDICTOR_BITS);
+        w.write_bits(0b001, 3)?;
+        w.write_bits(u64::from(PREDICTOR_BITS - 2), 3)?;
+        w.write_bits(0x0, 1)?; // no color cache
+        write_pixels(w, &modes)?;
     }
 
-    // parse into literals and backward references
-    let refs = tokenize_runs(&argb);
+    // color transform, applied to the residuals of the predictor
+    let multipliers = apply_cross_color_transform(&mut argb, width, CROSS_COLOR_BITS);
+    // Blocks without multipliers are left unchanged: if none has any, the
+    // transform is omitted.
+    if multipliers.iter().any(|&m| m != Multipliers::default()) {
+        w.write_bits(0b011, 3)?;
+        w.write_bits(u64::from(CROSS_COLOR_BITS - 2), 3)?;
+        w.write_bits(0x0, 1)?; // no color cache
+        let multipliers: Vec<u32> = multipliers.into_iter().map(Multipliers::to_argb).collect();
+        write_pixels(w, &multipliers)?;
+    }
 
-    let histogram = Histogram::from_segments(refs.segments(&argb));
+    // transforms done
+    w.write_bits(0x0, 1)?;
+
+    // color cache
+    w.write_bits(0x0, 1)?;
+
+    // meta-huffman codes
+    w.write_bits(0x0, 1)?;
+
+    write_pixels(w, &argb)?;
+
+    w.flush()?;
+    Ok(())
+}
+
+/// Writes the prefix codes and the pixel stream of an entropy-coded image,
+/// which follow its color cache and meta prefix code fields.
+fn write_pixels<W: Write>(w: &mut BitWriter<W>, argb: &[u32]) -> io::Result<()> {
+    // parse into literals and backward references
+    let refs = tokenize_runs(argb);
+
+    let histogram = Histogram::from_segments(refs.segments(argb));
 
     // compute and write huffman codes
     let mut green = PrefixCode::<NUM_GREEN_SYMBOLS>::new();
@@ -360,16 +385,13 @@ pub(crate) fn encode_frame_lossless<W: Write>(
     // write image data
     write_segments(
         w,
-        refs.segments(&argb),
+        refs.segments(argb),
         &green,
         &red,
         &blue,
         &alpha,
         &distance,
-    )?;
-
-    w.flush()?;
-    Ok(())
+    )
 }
 
 #[cfg(test)]
