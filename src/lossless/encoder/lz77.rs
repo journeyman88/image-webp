@@ -1,6 +1,6 @@
 //! LZ77 parsing with a hash chain.
 
-use super::backward_refs::{BackwardRefs, DistanceCodes, MAX_COPY_LENGTH, MAX_DISTANCE};
+use super::backward_refs::{DistanceCodes, Parsed, MAX_COPY_LENGTH, MAX_DISTANCE};
 
 /// Number of bits of the hash of two consecutive pixels.
 const HASH_BITS: u32 = 18;
@@ -175,27 +175,31 @@ impl<'a> MatchFinder<'a> {
 /// Parses the image with LZ77, taking at each position the best match the hash
 /// chain finds, with one step of lazy matching: a match is skipped when a longer
 /// one starts at the next pixel.
-pub(super) fn parse_lz77(argb: &[u32], width: usize) -> BackwardRefs {
+pub(super) fn parse_lz77(argb: &[u32], width: usize) -> Parsed {
     let finder = MatchFinder::new(argb, width);
-    let mut refs = BackwardRefs::default();
+    let mut parsed = Parsed::new();
     let mut pos = 0;
     while pos < argb.len() {
         let found = finder.find(pos);
-        if found.len < MIN_MATCH_LENGTH {
-            pos += 1;
-        } else if pos + 1 < argb.len() && finder.has_longer_match(pos + 1, found.len) {
-            // Write a literal so that the longer match can start next.
+        // A match is skipped when it is too short, or when a longer one starts at
+        // the next pixel: a literal is written so that the longer match can start
+        // next.
+        if found.len < MIN_MATCH_LENGTH
+            || (pos + 1 < argb.len() && finder.has_longer_match(pos + 1, found.len))
+        {
+            parsed.literal(argb[pos]);
             pos += 1;
         } else {
-            refs.push(pos, found.len, found.code);
+            parsed.copy(pos, found.len, found.code);
             pos += found.len;
         }
     }
-    refs
+    parsed
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::backward_refs::BackwardRefs;
     use super::*;
 
     /// Decoder-side mapping from distance code to distance.
@@ -235,7 +239,7 @@ mod tests {
     }
 
     fn check(argb: &[u32], width: usize) -> BackwardRefs {
-        let refs = parse_lz77(argb, width);
+        let refs = parse_lz77(argb, width).refs;
         assert_eq!(decode(&refs, argb, width), argb);
         refs
     }

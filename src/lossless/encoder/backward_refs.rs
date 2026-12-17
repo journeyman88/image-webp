@@ -3,6 +3,7 @@
 //! The parser makes every decision about how the image is represented; the
 //! entropy coding stage only counts and writes the resulting stream.
 
+use super::Histogram;
 use crate::lossless::DISTANCE_MAP;
 
 /// Maximum length of a single backward reference.
@@ -71,6 +72,39 @@ impl BackwardRefs {
             refs: &self.refs,
             pos: 0,
         }
+    }
+}
+
+/// The output of a parser: the parsed stream and its histogram without color
+/// cache, counted while parsing so that the pixels are still in the CPU cache.
+pub(super) struct Parsed {
+    pub(super) refs: BackwardRefs,
+    pub(super) histogram: Histogram,
+}
+
+impl Parsed {
+    pub(super) fn new() -> Self {
+        Self {
+            refs: BackwardRefs::default(),
+            histogram: Histogram::new(0),
+        }
+    }
+
+    /// Records a literal pixel.
+    #[inline]
+    pub(super) fn literal(&mut self, argb: u32) {
+        self.histogram.add_literal(argb);
+    }
+
+    /// Records a reference copying `len` pixels to pixel index `pos`, as
+    /// [`BackwardRefs::push`].
+    #[inline]
+    pub(super) fn copy(&mut self, pos: usize, len: usize, code: u32) {
+        self.refs.push(pos, len, code);
+        self.histogram.add_copy(BackwardRef {
+            len: len as u16,
+            code,
+        });
     }
 }
 
@@ -159,11 +193,12 @@ impl DistanceCodes {
 ///
 /// After a run reaches `MAX_COPY_LENGTH` the next pixel is always emitted as a
 /// literal, even if it still matches.
-pub(super) fn tokenize_runs(argb: &[u32]) -> BackwardRefs {
-    let mut refs = BackwardRefs::default();
+pub(super) fn tokenize_runs(argb: &[u32]) -> Parsed {
+    let mut parsed = Parsed::new();
     let mut i = 0;
     while i < argb.len() {
         let pixel = argb[i];
+        parsed.literal(pixel);
         i += 1;
 
         let run = argb[i..]
@@ -172,11 +207,11 @@ pub(super) fn tokenize_runs(argb: &[u32]) -> BackwardRefs {
             .take_while(|&&p| p == pixel)
             .count();
         if run > 0 {
-            refs.push(i, run, PREVIOUS_PIXEL_CODE);
+            parsed.copy(i, run, PREVIOUS_PIXEL_CODE);
             i += run;
         }
     }
-    refs
+    parsed
 }
 
 #[cfg(test)]
@@ -205,14 +240,14 @@ mod tests {
             .chain(std::iter::repeat(9).take(2 * MAX_COPY_LENGTH + 5))
             .chain([4, 5])
             .collect();
-        let refs = tokenize_runs(&pixels);
+        let refs = tokenize_runs(&pixels).refs;
         assert_eq!(expand(&refs, &pixels), pixels);
     }
 
     #[test]
     fn run_length_limit() {
         let pixels = vec![7u32; MAX_COPY_LENGTH + 3];
-        let refs = tokenize_runs(&pixels);
+        let refs = tokenize_runs(&pixels).refs;
         let segments: Vec<_> = refs.segments(&pixels).collect();
         assert_eq!(
             segments,
@@ -239,8 +274,8 @@ mod tests {
 
     #[test]
     fn empty_and_single() {
-        assert_eq!(tokenize_runs(&[]).segments(&[]).count(), 0);
-        let refs = tokenize_runs(&[5]);
+        assert_eq!(tokenize_runs(&[]).refs.segments(&[]).count(), 0);
+        let refs = tokenize_runs(&[5]).refs;
         let segments: Vec<_> = refs.segments(&[5]).collect();
         assert_eq!(
             segments,

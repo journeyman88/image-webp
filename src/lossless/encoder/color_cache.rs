@@ -288,7 +288,7 @@ mod tests {
     #[test]
     fn cache_indices_resolve_to_the_pixel() {
         let argb = pseudo_random_image(5000, 300);
-        let refs = parse_lz77(&argb, 50);
+        let refs = parse_lz77(&argb, 50).refs;
         for bits in 1..=11 {
             // Replay the decoder: every cache index must name the pixel it replaces.
             let mut decoder_cache = vec![0u32; 1 << bits];
@@ -327,8 +327,9 @@ mod tests {
                     // Black pixels start out in every cache slot.
                     argb.iter_mut().step_by(3).for_each(|p| *p = 0);
                 }
-                let refs = parse_lz77(&argb, width);
-                let base = Histogram::from_refs(&refs, &argb, 0);
+                let parsed = parse_lz77(&argb, width);
+                let (refs, base) = (parsed.refs, parsed.histogram);
+                assert_eq!(base, Histogram::from_refs(&refs, &argb, 0));
                 let histograms = histograms_for_cache_sizes(&refs, &argb, &base);
                 for (bits, histogram) in histograms.iter().enumerate() {
                     assert_eq!(

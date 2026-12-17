@@ -1,7 +1,7 @@
 use std::io::{self, Write};
 
 use crate::{ColorType, EncodingError};
-use backward_refs::{tokenize_runs, BackwardRef, BackwardRefs};
+use backward_refs::{tokenize_runs, BackwardRef, BackwardRefs, Parsed};
 use color_cache::{for_each_symbol, histograms_for_cache_sizes, visit_symbols, Symbol};
 use huffman::{huffman_cost, write_huffman_tree, write_single_entry_huffman_tree};
 use lz77::parse_lz77;
@@ -155,21 +155,27 @@ impl Histogram {
     #[inline]
     fn add(&mut self, symbol: Symbol) {
         match symbol {
-            Symbol::Literal(argb) => {
-                self.alpha[(argb >> 24) as usize] += 1;
-                self.red[(argb >> 16) as usize & 0xff] += 1;
-                self.green[(argb >> 8) as usize & 0xff] += 1;
-                self.blue[argb as usize & 0xff] += 1;
-            }
+            Symbol::Literal(argb) => self.add_literal(argb),
             Symbol::CacheIndex(index) => self.green[NUM_GREEN_SYMBOLS + index] += 1,
-            Symbol::Copy(BackwardRef { len, code }) => {
-                let (length_symbol, length_extra_bits, _) = prefix_encode(u32::from(len));
-                self.green[256 + length_symbol as usize] += 1;
-                let (distance_symbol, distance_extra_bits, _) = prefix_encode(code);
-                self.distance[distance_symbol as usize] += 1;
-                self.extra_bits += u64::from(length_extra_bits) + u64::from(distance_extra_bits);
-            }
+            Symbol::Copy(backward_ref) => self.add_copy(backward_ref),
         }
+    }
+
+    #[inline]
+    fn add_literal(&mut self, argb: u32) {
+        self.alpha[(argb >> 24) as usize] += 1;
+        self.red[(argb >> 16) as usize & 0xff] += 1;
+        self.green[(argb >> 8) as usize & 0xff] += 1;
+        self.blue[argb as usize & 0xff] += 1;
+    }
+
+    #[inline]
+    fn add_copy(&mut self, BackwardRef { len, code }: BackwardRef) {
+        let (length_symbol, length_extra_bits, _) = prefix_encode(u32::from(len));
+        self.green[256 + length_symbol as usize] += 1;
+        let (distance_symbol, distance_extra_bits, _) = prefix_encode(code);
+        self.distance[distance_symbol as usize] += 1;
+        self.extra_bits += u64::from(length_extra_bits) + u64::from(distance_extra_bits);
     }
 
     /// Exact size in bits of the five prefix codes and of the symbols and extra
@@ -396,13 +402,12 @@ pub(crate) fn encode_frame_lossless<W: Write>(
     // Parse into literals and backward references with each strategy and keep
     // the one that encodes smallest. Like libwebp, compare them without color
     // cache, then pick the best cache size for the winner only.
-    let (refs, histogram_without_cache) = [tokenize_runs(&argb), parse_lz77(&argb, width as usize)]
+    let Parsed {
+        refs,
+        histogram: histogram_without_cache,
+    } = [tokenize_runs(&argb), parse_lz77(&argb, width as usize)]
         .into_iter()
-        .map(|refs| {
-            let histogram = Histogram::from_refs(&refs, &argb, 0);
-            (refs, histogram)
-        })
-        .min_by_key(|(_, histogram)| histogram.cost())
+        .min_by_key(|parsed| parsed.histogram.cost())
         .unwrap();
     let mut histograms = histograms_for_cache_sizes(&refs, &argb, &histogram_without_cache);
     let cache_bits = histograms
