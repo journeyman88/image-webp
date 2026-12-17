@@ -5,12 +5,6 @@ use super::backward_refs::{DistanceCodes, Parsed, MAX_COPY_LENGTH, MAX_DISTANCE}
 /// Number of bits of the hash of two consecutive pixels.
 const HASH_BITS: u32 = 18;
 
-/// Maximum number of earlier positions examined when looking for a match.
-///
-/// Measured on the test images: each step of 4 changes the output size by
-/// less than 0.1% and the encoding time by about 5%.
-const MAX_CHAIN_LENGTH: usize = 12;
-
 /// Hash chain candidates examined by lazy matching, after the pixels to the
 /// left and above.
 ///
@@ -29,6 +23,16 @@ const MIN_MATCH_LENGTH: usize = 2;
 
 /// Marks the end of a hash chain.
 const NO_POSITION: u32 = u32::MAX;
+
+/// How hard the parser looks for matches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Lz77Params {
+    /// Maximum number of earlier positions of the hash chain examined when
+    /// looking for a match, after the pixels to the left and above.
+    pub(super) max_chain_length: usize,
+    /// Whether a match is skipped when a longer one starts at the next pixel.
+    pub(super) lazy_matching: bool,
+}
 
 /// A candidate backward reference for one position.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,10 +73,11 @@ struct MatchFinder<'a> {
     /// same hash, or `NO_POSITION`.
     previous: Vec<u32>,
     distance_codes: DistanceCodes,
+    max_chain_length: usize,
 }
 
 impl<'a> MatchFinder<'a> {
-    fn new(argb: &'a [u32], width: usize) -> Self {
+    fn new(argb: &'a [u32], width: usize, max_chain_length: usize) -> Self {
         let mut head = vec![NO_POSITION; 1 << HASH_BITS];
         let mut previous = vec![NO_POSITION; argb.len()];
         for (pos, pair) in argb.windows(2).enumerate() {
@@ -85,6 +90,7 @@ impl<'a> MatchFinder<'a> {
             width,
             previous,
             distance_codes: DistanceCodes::new(width),
+            max_chain_length,
         }
     }
 
@@ -122,7 +128,7 @@ impl<'a> MatchFinder<'a> {
         }
 
         let mut candidate = self.previous[pos];
-        let mut remaining = MAX_CHAIN_LENGTH;
+        let mut remaining = self.max_chain_length;
         while candidate != NO_POSITION && remaining > 0 && best.len < max_len {
             let distance = pos - candidate as usize;
             if distance > MAX_DISTANCE {
@@ -173,10 +179,10 @@ impl<'a> MatchFinder<'a> {
 }
 
 /// Parses the image with LZ77, taking at each position the best match the hash
-/// chain finds, with one step of lazy matching: a match is skipped when a longer
-/// one starts at the next pixel.
-pub(super) fn parse_lz77(argb: &[u32], width: usize) -> Parsed {
-    let finder = MatchFinder::new(argb, width);
+/// chain finds, optionally with one step of lazy matching: a match is skipped
+/// when a longer one starts at the next pixel.
+pub(super) fn parse_lz77(argb: &[u32], width: usize, params: Lz77Params) -> Parsed {
+    let finder = MatchFinder::new(argb, width, params.max_chain_length);
     let mut parsed = Parsed::new();
     let mut pos = 0;
     while pos < argb.len() {
@@ -185,7 +191,9 @@ pub(super) fn parse_lz77(argb: &[u32], width: usize) -> Parsed {
         // the next pixel: a literal is written so that the longer match can start
         // next.
         if found.len < MIN_MATCH_LENGTH
-            || (pos + 1 < argb.len() && finder.has_longer_match(pos + 1, found.len))
+            || (params.lazy_matching
+                && pos + 1 < argb.len()
+                && finder.has_longer_match(pos + 1, found.len))
         {
             parsed.literal(argb[pos]);
             pos += 1;
@@ -198,7 +206,7 @@ pub(super) fn parse_lz77(argb: &[u32], width: usize) -> Parsed {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::backward_refs::BackwardRefs;
     use super::*;
 
@@ -238,8 +246,26 @@ mod tests {
         }
     }
 
+    /// Parameters used by the tests that look at the chosen references.
+    pub(in super::super) const THOROUGH: Lz77Params = Lz77Params {
+        max_chain_length: 12,
+        lazy_matching: true,
+    };
+
+    /// Checks that every parameter set parses `argb` into a stream that
+    /// rebuilds it, and returns the stream of `THOROUGH`.
     fn check(argb: &[u32], width: usize) -> BackwardRefs {
-        let refs = parse_lz77(argb, width).refs;
+        for max_chain_length in [0, 1, 50] {
+            for lazy_matching in [false, true] {
+                let params = Lz77Params {
+                    max_chain_length,
+                    lazy_matching,
+                };
+                let refs = parse_lz77(argb, width, params).refs;
+                assert_eq!(decode(&refs, argb, width), argb, "{params:?}");
+            }
+        }
+        let refs = parse_lz77(argb, width, THOROUGH).refs;
         assert_eq!(decode(&refs, argb, width), argb);
         refs
     }
