@@ -3,11 +3,20 @@
 //! The parser makes every decision about how the image is represented; the
 //! entropy coding stage only counts and writes the resulting stream.
 
+use crate::lossless::DISTANCE_MAP;
+
 /// Maximum length of a single backward reference.
 pub(super) const MAX_COPY_LENGTH: usize = 4096;
 
 /// Distance code of the pixel immediately to the left, i.e. plane code (1, 0).
 pub(super) const PREVIOUS_PIXEL_CODE: u32 = 2;
+
+/// Number of distance codes that refer to 2D offsets.
+const NUM_PLANE_CODES: u32 = 120;
+
+/// Largest distance a backward reference can have: distance codes are at most
+/// `1 << 20` and linear distances are offset by `NUM_PLANE_CODES`.
+pub(super) const MAX_DISTANCE: usize = (1 << 20) - NUM_PLANE_CODES as usize;
 
 /// A backward reference, as written to the bitstream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,7 +49,7 @@ impl BackwardRefs {
     /// Appends a reference copying `len` pixels to pixel index `pos`.
     ///
     /// References must be pushed in increasing, non-overlapping order.
-    fn push(&mut self, pos: usize, len: usize, code: u32) {
+    pub(super) fn push(&mut self, pos: usize, len: usize, code: u32) {
         debug_assert!((1..=MAX_COPY_LENGTH).contains(&len));
         debug_assert!(self.refs.last().map_or(true, |r| {
             r.pos as usize + usize::from(r.backward_ref.len) <= pos
@@ -72,6 +81,8 @@ pub(super) struct Segment<'a> {
     pub(super) literals: &'a [u32],
     /// Reference following the literals; `None` only for the last segment.
     pub(super) backward_ref: Option<BackwardRef>,
+    /// Pixels produced by `backward_ref`; empty if there is none.
+    pub(super) copied: &'a [u32],
 }
 
 /// Iterator over the segments of a [`BackwardRefs`].
@@ -88,12 +99,14 @@ impl<'a> Iterator for Segments<'a> {
     fn next(&mut self) -> Option<Segment<'a>> {
         if let Some((placed, rest)) = self.refs.split_first() {
             let start = placed.pos as usize;
+            let end = start + usize::from(placed.backward_ref.len);
             let literals = &self.argb[self.pos..start];
             self.refs = rest;
-            self.pos = start + usize::from(placed.backward_ref.len);
+            self.pos = end;
             Some(Segment {
                 literals,
                 backward_ref: Some(placed.backward_ref),
+                copied: &self.argb[start..end],
             })
         } else if self.pos < self.argb.len() {
             let literals = &self.argb[self.pos..];
@@ -101,9 +114,42 @@ impl<'a> Iterator for Segments<'a> {
             Some(Segment {
                 literals,
                 backward_ref: None,
+                copied: &[],
             })
         } else {
             None
+        }
+    }
+}
+
+/// Maps linear backward distances to distance codes for one image width.
+pub(super) struct DistanceCodes {
+    /// Smallest plane code for each distance, or 0 if there is none.
+    plane_codes: Vec<u8>,
+}
+
+impl DistanceCodes {
+    pub(super) fn new(width: usize) -> Self {
+        // Same mapping as the decoder: plane code `c` is the offset
+        // DISTANCE_MAP[c - 1], with distances below 1 clamped to 1.
+        let distance =
+            |(dx, dy): (i8, i8)| (i64::from(dx) + i64::from(dy) * width as i64).max(1) as usize;
+        let max_distance = DISTANCE_MAP.iter().copied().map(distance).max().unwrap();
+        let mut plane_codes = vec![0u8; max_distance + 1];
+        // Visit codes in decreasing order so that the smallest code wins.
+        for (index, &offset) in DISTANCE_MAP.iter().enumerate().rev() {
+            plane_codes[distance(offset)] = index as u8 + 1;
+        }
+        Self { plane_codes }
+    }
+
+    /// Returns the cheapest distance code for `distance` (at least 1).
+    #[inline]
+    pub(super) fn code(&self, distance: usize) -> u32 {
+        debug_assert!((1..=MAX_DISTANCE).contains(&distance));
+        match self.plane_codes.get(distance) {
+            Some(&code) if code != 0 => u32::from(code),
+            _ => distance as u32 + NUM_PLANE_CODES,
         }
     }
 }
@@ -177,6 +223,7 @@ mod tests {
                         len: MAX_COPY_LENGTH as u16,
                         code: PREVIOUS_PIXEL_CODE
                     }),
+                    copied: &[7; MAX_COPY_LENGTH],
                 },
                 Segment {
                     literals: &[7],
@@ -184,6 +231,7 @@ mod tests {
                         len: 1,
                         code: PREVIOUS_PIXEL_CODE
                     }),
+                    copied: &[7],
                 },
             ]
         );
@@ -198,8 +246,45 @@ mod tests {
             segments,
             [Segment {
                 literals: &[5],
-                backward_ref: None
+                backward_ref: None,
+                copied: &[],
             }]
         );
+    }
+
+    /// Decoder-side mapping from distance code to distance.
+    fn code_to_distance(code: u32, width: usize) -> usize {
+        if code > NUM_PLANE_CODES {
+            (code - NUM_PLANE_CODES) as usize
+        } else {
+            let (dx, dy) = DISTANCE_MAP[code as usize - 1];
+            (i64::from(dx) + i64::from(dy) * width as i64).max(1) as usize
+        }
+    }
+
+    #[test]
+    fn distance_codes_roundtrip() {
+        for width in [1, 2, 3, 7, 8, 9, 16, 100, 16384] {
+            let codes = DistanceCodes::new(width);
+            let max = (10 * width + 20).min(MAX_DISTANCE);
+            for distance in (1..=max).chain([MAX_DISTANCE - 1, MAX_DISTANCE]) {
+                let code = codes.code(distance);
+                assert_eq!(code_to_distance(code, width), distance, "width {width}");
+                // No smaller code maps to the same distance.
+                for smaller in 1..code.min(NUM_PLANE_CODES + 1) {
+                    assert_ne!(code_to_distance(smaller, width), distance);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn distance_codes_neighbors() {
+        let codes = DistanceCodes::new(100);
+        assert_eq!(codes.code(100), 1); // above
+        assert_eq!(codes.code(1), 2); // left
+        assert_eq!(codes.code(101), 3); // above left
+        assert_eq!(codes.code(99), 4); // above right
+        assert_eq!(codes.code(1000), 1120); // ten rows above is not a plane code
     }
 }

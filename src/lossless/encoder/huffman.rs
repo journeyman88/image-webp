@@ -43,17 +43,41 @@ fn write_simple_code<W: Write>(w: &mut BitWriter<W>, symbols: &[u8]) -> io::Resu
     Ok(())
 }
 
-/// Builds a prefix code for `frequencies` and writes it to the bitstream.
+/// How a prefix code is transmitted.
+enum Transmission {
+    /// A simple code with one or two symbols, in increasing order.
+    Simple { symbols: [u8; 2], count: usize },
+    /// A normal code, as code length code tokens.
+    Normal(Vec<CodeLengthToken>),
+}
+
+impl Transmission {
+    /// Size in bits of the transmitted code (not of the symbols it encodes).
+    fn cost(&self) -> u64 {
+        match self {
+            Self::Simple { symbols, count } => {
+                let first = if symbols[0] <= 1 { 1 } else { 8 };
+                let second = if *count == 2 { 8 } else { 0 };
+                3 + first + second
+            }
+            Self::Normal(tokens) => best_code_length_code(tokens).cost,
+        }
+    }
+
+    fn write<W: Write>(&self, w: &mut BitWriter<W>) -> io::Result<()> {
+        match self {
+            Self::Simple { symbols, count } => write_simple_code(w, &symbols[..*count]),
+            Self::Normal(tokens) => best_code_length_code(tokens).write(w),
+        }
+    }
+}
+
+/// Builds a prefix code for `frequencies` and decides how to transmit it.
 ///
 /// On return `lengths` and `codes` hold the code of every symbol, as the decoder
 /// will reconstruct it. When at most one symbol is used, all lengths are zero:
 /// that symbol costs no bits.
-pub(crate) fn write_huffman_tree<W: Write>(
-    w: &mut BitWriter<W>,
-    frequencies: &[u32],
-    lengths: &mut [u8],
-    codes: &mut [u16],
-) -> io::Result<()> {
+fn build_code(frequencies: &[u32], lengths: &mut [u8], codes: &mut [u16]) -> Transmission {
     assert_eq!(frequencies.len(), lengths.len());
     assert_eq!(frequencies.len(), codes.len());
     lengths.fill(0);
@@ -66,29 +90,66 @@ pub(crate) fn write_huffman_tree<W: Write>(
 
     match (first, second) {
         // Decoders reject a code without symbols, so write one that is never used.
-        (None, _) => write_simple_code(w, &[0]),
-        (Some(a), None) if a < 256 => write_simple_code(w, &[a as u8]),
+        (None, _) => Transmission::Simple {
+            symbols: [0, 0],
+            count: 1,
+        },
+        (Some(a), None) if a < 256 => Transmission::Simple {
+            symbols: [a as u8, 0],
+            count: 1,
+        },
         (Some(a), Some(b)) if !more && b < 256 => {
             lengths[a] = 1;
             lengths[b] = 1;
             codes[a] = 0;
             codes[b] = 1;
-            write_simple_code(w, &[a as u8, b as u8])
+            Transmission::Simple {
+                symbols: [a as u8, b as u8],
+                count: 2,
+            }
         }
         (Some(a), None) => {
             // A single symbol above 255 needs a normal code. With only one
             // non-zero code length the decoder reads it with no bits.
             lengths[a] = 1;
-            write_normal_code(w, lengths)?;
+            let tokens = tokenize_code_lengths(lengths);
             lengths[a] = 0;
-            Ok(())
+            Transmission::Normal(tokens)
         }
         _ => {
             let built = build_huffman_tree(frequencies, lengths, codes, MAX_CODE_LENGTH);
             debug_assert!(built);
-            write_normal_code(w, lengths)
+            Transmission::Normal(tokenize_code_lengths(lengths))
         }
     }
+}
+
+/// Builds a prefix code for `frequencies` and writes it to the bitstream.
+///
+/// On return `lengths` and `codes` hold the code of every symbol, as the decoder
+/// will reconstruct it. When at most one symbol is used, all lengths are zero:
+/// that symbol costs no bits.
+pub(crate) fn write_huffman_tree<W: Write>(
+    w: &mut BitWriter<W>,
+    frequencies: &[u32],
+    lengths: &mut [u8],
+    codes: &mut [u16],
+) -> io::Result<()> {
+    build_code(frequencies, lengths, codes).write(w)
+}
+
+/// Returns the exact size in bits of the prefix code `write_huffman_tree`
+/// would write for `frequencies`, plus the size of the symbols it encodes.
+pub(crate) fn huffman_cost(frequencies: &[u32]) -> u64 {
+    let mut lengths = vec![0u8; frequencies.len()];
+    let mut codes = vec![0u16; frequencies.len()];
+    let transmission = build_code(frequencies, &mut lengths, &mut codes);
+    let symbols: u64 = frequencies
+        .iter()
+        .zip(&lengths)
+        .map(|(&f, &l)| u64::from(f) * u64::from(l))
+        .sum();
+    transmission.cost() + symbols
 }
 
 /// One symbol of the code length code, with the value of its extra bits.
@@ -275,11 +336,10 @@ fn token_count_bit_pairs(count: usize) -> u8 {
     (bits.div_ceil(2) as u8).max(1)
 }
 
-/// Writes a normal prefix code given its code lengths, choosing whether to
-/// write the token count to omit trailing zero lengths.
-fn write_normal_code<W: Write>(w: &mut BitWriter<W>, lengths: &[u8]) -> io::Result<()> {
-    let tokens = tokenize_code_lengths(lengths);
-    let full = CodeLengthCode::new(&tokens, false);
+/// Builds the code length code for `tokens`, choosing whether to write the
+/// token count so that trailing zero lengths can be omitted.
+fn best_code_length_code(tokens: &[CodeLengthToken]) -> CodeLengthCode<'_> {
+    let full = CodeLengthCode::new(tokens, false);
 
     let trimmed_count = tokens
         .iter()
@@ -288,10 +348,10 @@ fn write_normal_code<W: Write>(w: &mut BitWriter<W>, lengths: &[u8]) -> io::Resu
     if trimmed_count >= 2 && trimmed_count < tokens.len() {
         let trimmed = CodeLengthCode::new(&tokens[..trimmed_count], true);
         if trimmed.cost < full.cost {
-            return trimmed.write(w);
+            return trimmed;
         }
     }
-    full.write(w)
+    full
 }
 
 fn build_huffman_tree(
@@ -545,11 +605,20 @@ mod tests {
             nbits: 0,
         };
         write_huffman_tree(&mut w, frequencies, &mut lengths, &mut codes).unwrap();
-        let code_bits = w.nbits as usize;
         for &s in &used {
             w.write_bits(u64::from(codes[s]), lengths[s]).unwrap();
         }
+        let total_bits = w.writer.len() * 8 + w.nbits as usize;
+        let code_bits = total_bits - used.iter().map(|&s| usize::from(lengths[s])).sum::<usize>();
         w.flush().unwrap();
+
+        // The cost estimate must match what is written, with each symbol
+        // repeated as many times as its frequency.
+        let symbol_bits: u64 = used
+            .iter()
+            .map(|&s| u64::from(frequencies[s]) * u64::from(lengths[s]))
+            .sum();
+        assert_eq!(huffman_cost(frequencies), code_bits as u64 + symbol_bits);
 
         let mut r = BitReader {
             data: &data,

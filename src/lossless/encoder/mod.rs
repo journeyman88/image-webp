@@ -1,11 +1,15 @@
 use std::io::{self, Write};
 
 use crate::{ColorType, EncodingError};
-use backward_refs::{tokenize_runs, Segment};
-use huffman::{write_huffman_tree, write_single_entry_huffman_tree};
+use backward_refs::{tokenize_runs, BackwardRef, BackwardRefs};
+use color_cache::{for_each_symbol, histograms_for_cache_sizes, visit_symbols, Symbol};
+use huffman::{huffman_cost, write_huffman_tree, write_single_entry_huffman_tree};
+use lz77::parse_lz77;
 
 mod backward_refs;
+mod color_cache;
 mod huffman;
+mod lz77;
 
 struct BitWriter<W> {
     writer: W,
@@ -98,40 +102,95 @@ const fn subtract_green(argb: u32) -> u32 {
     (argb & 0xff00_ff00) | red_blue
 }
 
+/// Size of the green alphabet for a color cache of `cache_bits` bits (0 for none).
+const fn green_alphabet_size(cache_bits: u8) -> usize {
+    if cache_bits == 0 {
+        NUM_GREEN_SYMBOLS
+    } else {
+        NUM_GREEN_SYMBOLS + (1 << cache_bits)
+    }
+}
+
 /// Symbol frequencies of the five prefix codes of one Huffman group.
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Histogram {
-    /// Green literals followed by the length prefix symbols.
-    green: [u32; NUM_GREEN_SYMBOLS],
+    /// Green literals, then length prefix symbols, then color cache indices.
+    green: Vec<u32>,
     red: [u32; 256],
     blue: [u32; 256],
     alpha: [u32; 256],
     distance: [u32; NUM_DISTANCE_SYMBOLS],
+    /// Number of extra bits written after length and distance symbols.
+    extra_bits: u64,
 }
 
 impl Histogram {
-    fn from_segments<'a>(segments: impl Iterator<Item = Segment<'a>>) -> Self {
-        let mut histogram = Self {
-            green: [0; NUM_GREEN_SYMBOLS],
+    fn new(cache_bits: u8) -> Self {
+        Self {
+            green: vec![0; green_alphabet_size(cache_bits)],
             red: [0; 256],
             blue: [0; 256],
             alpha: [0; 256],
             distance: [0; NUM_DISTANCE_SYMBOLS],
-        };
-        for segment in segments {
-            for &argb in segment.literals {
-                histogram.alpha[(argb >> 24) as usize] += 1;
-                histogram.red[(argb >> 16) as usize & 0xff] += 1;
-                histogram.green[(argb >> 8) as usize & 0xff] += 1;
-                histogram.blue[argb as usize & 0xff] += 1;
+            extra_bits: 0,
+        }
+    }
+
+    /// Counts the symbols of `refs` coded with a color cache of `cache_bits` bits.
+    fn from_refs(refs: &BackwardRefs, argb: &[u32], cache_bits: u8) -> Self {
+        let mut histogram = Self::new(cache_bits);
+        visit_symbols(refs, argb, cache_bits, |symbol| histogram.add(symbol));
+        histogram
+    }
+
+    /// Returns a copy with the green alphabet sized for `cache_bits`; cache
+    /// index counts are reset.
+    fn with_cache_bits(&self, cache_bits: u8) -> Self {
+        let mut histogram = self.clone();
+        histogram.green.truncate(NUM_GREEN_SYMBOLS);
+        histogram.green.resize(green_alphabet_size(cache_bits), 0);
+        histogram
+    }
+
+    #[inline]
+    fn add(&mut self, symbol: Symbol) {
+        match symbol {
+            Symbol::Literal(argb) => {
+                self.alpha[(argb >> 24) as usize] += 1;
+                self.red[(argb >> 16) as usize & 0xff] += 1;
+                self.green[(argb >> 8) as usize & 0xff] += 1;
+                self.blue[argb as usize & 0xff] += 1;
             }
-            if let Some(backward_ref) = segment.backward_ref {
-                let (length_symbol, _, _) = prefix_encode(u32::from(backward_ref.len));
-                histogram.green[256 + length_symbol as usize] += 1;
-                let (distance_symbol, _, _) = prefix_encode(backward_ref.code);
-                histogram.distance[distance_symbol as usize] += 1;
+            Symbol::CacheIndex(index) => self.green[NUM_GREEN_SYMBOLS + index] += 1,
+            Symbol::Copy(BackwardRef { len, code }) => {
+                let (length_symbol, length_extra_bits, _) = prefix_encode(u32::from(len));
+                self.green[256 + length_symbol as usize] += 1;
+                let (distance_symbol, distance_extra_bits, _) = prefix_encode(code);
+                self.distance[distance_symbol as usize] += 1;
+                self.extra_bits += u64::from(length_extra_bits) + u64::from(distance_extra_bits);
             }
         }
-        histogram
+    }
+
+    /// Turns one counted literal `argb` into a hit at color cache `index`.
+    #[inline]
+    fn move_literal_to_cache(&mut self, argb: u32, index: usize) {
+        self.alpha[(argb >> 24) as usize] -= 1;
+        self.red[(argb >> 16) as usize & 0xff] -= 1;
+        self.green[(argb >> 8) as usize & 0xff] -= 1;
+        self.blue[argb as usize & 0xff] -= 1;
+        self.green[NUM_GREEN_SYMBOLS + index] += 1;
+    }
+
+    /// Exact size in bits of the five prefix codes and of the symbols and extra
+    /// bits they encode.
+    fn cost(&self) -> u64 {
+        huffman_cost(&self.green)
+            + huffman_cost(&self.red)
+            + huffman_cost(&self.blue)
+            + huffman_cost(&self.alpha)
+            + huffman_cost(&self.distance)
+            + self.extra_bits
     }
 }
 
@@ -139,26 +198,20 @@ impl Histogram {
 ///
 /// A code with at most one used symbol keeps all lengths at zero, so its
 /// symbol costs no bits when written.
-struct PrefixCode<const N: usize> {
-    lengths: [u8; N],
-    codes: [u16; N],
+struct PrefixCode {
+    lengths: Vec<u8>,
+    codes: Vec<u16>,
 }
 
-impl<const N: usize> PrefixCode<N> {
-    const fn new() -> Self {
-        Self {
-            lengths: [0; N],
-            codes: [0; N],
-        }
-    }
-
+impl PrefixCode {
     /// Builds the code from `frequencies` and writes its tree to the bitstream.
-    fn write_tree<W: Write>(
-        &mut self,
-        w: &mut BitWriter<W>,
-        frequencies: &[u32; N],
-    ) -> io::Result<()> {
-        write_huffman_tree(w, frequencies, &mut self.lengths, &mut self.codes)
+    fn write<W: Write>(w: &mut BitWriter<W>, frequencies: &[u32]) -> io::Result<Self> {
+        let mut code = Self {
+            lengths: vec![0; frequencies.len()],
+            codes: vec![0; frequencies.len()],
+        };
+        write_huffman_tree(w, frequencies, &mut code.lengths, &mut code.codes)?;
+        Ok(code)
     }
 
     /// Returns the code of `symbol` and its length in bits.
@@ -168,43 +221,62 @@ impl<const N: usize> PrefixCode<N> {
     }
 }
 
-/// Writes the entropy-coded pixel stream.
-fn write_segments<'a, W: Write>(
-    w: &mut BitWriter<W>,
-    segments: impl Iterator<Item = Segment<'a>>,
-    green: &PrefixCode<NUM_GREEN_SYMBOLS>,
-    red: &PrefixCode<256>,
-    blue: &PrefixCode<256>,
-    alpha: &PrefixCode<256>,
-    distance: &PrefixCode<NUM_DISTANCE_SYMBOLS>,
-) -> io::Result<()> {
-    for segment in segments {
-        for &argb in segment.literals {
-            // The four channel codes are at most 15 bits each, so they fit in one write.
-            let (green_code, green_len) = green.get((argb >> 8) as usize & 0xff);
-            let (red_code, red_len) = red.get((argb >> 16) as usize & 0xff);
-            let (blue_code, blue_len) = blue.get(argb as usize & 0xff);
-            let (alpha_code, alpha_len) = alpha.get((argb >> 24) as usize);
+/// The five prefix codes of one Huffman group.
+struct PrefixCodes {
+    green: PrefixCode,
+    red: PrefixCode,
+    blue: PrefixCode,
+    alpha: PrefixCode,
+    distance: PrefixCode,
+}
 
-            let code = green_code
-                | (red_code << green_len)
-                | (blue_code << (green_len + red_len))
-                | (alpha_code << (green_len + red_len + blue_len));
-            w.write_bits(code, green_len + red_len + blue_len + alpha_len)?;
-        }
-        if let Some(backward_ref) = segment.backward_ref {
-            let (symbol, extra_bits, extra_value) = prefix_encode(u32::from(backward_ref.len));
-            let (symbol_code, symbol_len) = green.get(256 + symbol as usize);
-            w.write_bits(symbol_code, symbol_len)?;
-            w.write_bits(u64::from(extra_value), extra_bits)?;
+impl PrefixCodes {
+    /// Builds the codes for `histogram` and writes them to the bitstream.
+    fn write<W: Write>(w: &mut BitWriter<W>, histogram: &Histogram) -> io::Result<Self> {
+        // Channels that are constant (red and blue of gray images, alpha of
+        // opaque ones) have a single symbol, written as a zero-cost simple code.
+        Ok(Self {
+            green: PrefixCode::write(w, &histogram.green)?,
+            red: PrefixCode::write(w, &histogram.red)?,
+            blue: PrefixCode::write(w, &histogram.blue)?,
+            alpha: PrefixCode::write(w, &histogram.alpha)?,
+            distance: PrefixCode::write(w, &histogram.distance)?,
+        })
+    }
 
-            let (symbol, extra_bits, extra_value) = prefix_encode(backward_ref.code);
-            let (symbol_code, symbol_len) = distance.get(symbol as usize);
-            w.write_bits(symbol_code, symbol_len)?;
-            w.write_bits(u64::from(extra_value), extra_bits)?;
+    #[inline]
+    fn write_symbol<W: Write>(&self, w: &mut BitWriter<W>, symbol: Symbol) -> io::Result<()> {
+        match symbol {
+            Symbol::Literal(argb) => {
+                // The four channel codes are at most 15 bits each, so they fit in one write.
+                let (green_code, green_len) = self.green.get((argb >> 8) as usize & 0xff);
+                let (red_code, red_len) = self.red.get((argb >> 16) as usize & 0xff);
+                let (blue_code, blue_len) = self.blue.get(argb as usize & 0xff);
+                let (alpha_code, alpha_len) = self.alpha.get((argb >> 24) as usize);
+
+                let code = green_code
+                    | (red_code << green_len)
+                    | (blue_code << (green_len + red_len))
+                    | (alpha_code << (green_len + red_len + blue_len));
+                w.write_bits(code, green_len + red_len + blue_len + alpha_len)
+            }
+            Symbol::CacheIndex(index) => {
+                let (code, len) = self.green.get(NUM_GREEN_SYMBOLS + index);
+                w.write_bits(code, len)
+            }
+            Symbol::Copy(BackwardRef { len, code }) => {
+                let (symbol, extra_bits, extra_value) = prefix_encode(u32::from(len));
+                let (symbol_code, symbol_len) = self.green.get(256 + symbol as usize);
+                w.write_bits(symbol_code, symbol_len)?;
+                w.write_bits(u64::from(extra_value), extra_bits)?;
+
+                let (symbol, extra_bits, extra_value) = prefix_encode(code);
+                let (symbol_code, symbol_len) = self.distance.get(symbol as usize);
+                w.write_bits(symbol_code, symbol_len)?;
+                w.write_bits(u64::from(extra_value), extra_bits)
+            }
         }
     }
-    Ok(())
 }
 
 /// Allows fine-tuning some encoder parameters.
@@ -291,12 +363,6 @@ pub(crate) fn encode_frame_lossless<W: Write>(
     // transforms done
     w.write_bits(0x0, 1)?;
 
-    // color cache
-    w.write_bits(0x0, 1)?;
-
-    // meta-huffman codes
-    w.write_bits(0x0, 1)?;
-
     // expand to ARGB (alpha in the most significant byte)
     let mut argb: Vec<u32> = match color {
         ColorType::L8 => data
@@ -337,36 +403,44 @@ pub(crate) fn encode_frame_lossless<W: Write>(
         argb[0] = sub_pixels(argb[0], 0xff00_0000);
     }
 
-    // parse into literals and backward references
-    let refs = tokenize_runs(&argb);
+    // Parse into literals and backward references with each strategy and keep
+    // the one that encodes smallest. Like libwebp, compare them without color
+    // cache, then pick the best cache size for the winner only.
+    let refs = [tokenize_runs(&argb), parse_lz77(&argb, width as usize)]
+        .into_iter()
+        .min_by_key(|refs| Histogram::from_refs(refs, &argb, 0).cost())
+        .unwrap();
+    let cache_bits = histograms_for_cache_sizes(&refs, &argb)
+        .iter()
+        .enumerate()
+        .map(|(bits, histogram)| {
+            // Enabling the cache also costs its 4-bit size in the header.
+            let header_bits = if bits > 0 { 4 } else { 0 };
+            (bits as u8, histogram.cost() + header_bits)
+        })
+        .min_by_key(|&(_, cost)| cost)
+        .unwrap()
+        .0;
 
-    let histogram = Histogram::from_segments(refs.segments(&argb));
+    // color cache
+    if cache_bits > 0 {
+        w.write_bits(1, 1)?;
+        w.write_bits(u64::from(cache_bits), 4)?;
+    } else {
+        w.write_bits(0, 1)?;
+    }
+
+    // meta-huffman codes
+    w.write_bits(0x0, 1)?;
 
     // compute and write huffman codes
-    let mut green = PrefixCode::<NUM_GREEN_SYMBOLS>::new();
-    let mut red = PrefixCode::<256>::new();
-    let mut blue = PrefixCode::<256>::new();
-    let mut alpha = PrefixCode::<256>::new();
-    let mut distance = PrefixCode::<NUM_DISTANCE_SYMBOLS>::new();
-
-    // Channels that are constant (red and blue of gray images, alpha of opaque
-    // ones) have a single symbol, which is written as a zero-cost simple code.
-    green.write_tree(w, &histogram.green)?;
-    red.write_tree(w, &histogram.red)?;
-    blue.write_tree(w, &histogram.blue)?;
-    alpha.write_tree(w, &histogram.alpha)?;
-    distance.write_tree(w, &histogram.distance)?;
+    let histogram = Histogram::from_refs(&refs, &argb, cache_bits);
+    let codes = PrefixCodes::write(w, &histogram)?;
 
     // write image data
-    write_segments(
-        w,
-        refs.segments(&argb),
-        &green,
-        &red,
-        &blue,
-        &alpha,
-        &distance,
-    )?;
+    for_each_symbol(&refs, &argb, cache_bits, |symbol| {
+        codes.write_symbol(w, symbol)
+    })?;
 
     w.flush()?;
     Ok(())
