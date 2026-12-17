@@ -3,11 +3,13 @@ use std::io::{self, Write};
 use crate::{ColorType, EncodingError};
 use backward_refs::{tokenize_runs, BackwardRef, BackwardRefs, Parsed};
 use color_cache::{for_each_symbol, histograms_for_cache_sizes, visit_symbols, Symbol};
+use color_indexing::Palette;
 use huffman::{huffman_cost, write_huffman_tree, write_single_entry_huffman_tree};
 use lz77::parse_lz77;
 
 mod backward_refs;
 mod color_cache;
+mod color_indexing;
 mod huffman;
 mod lz77;
 
@@ -343,24 +345,9 @@ pub(crate) fn encode_frame_lossless<W: Write>(
         w.write_bits(u64::from(is_alpha), 1)?; // alpha used
         w.write_bits(0x0, 3)?; // version
     }
-    // subtract green transform
-    w.write_bits(0b101, 3)?;
-
-    // predictor transform
-    if params.use_predictor_transform {
-        w.write_bits(0b111001, 6)?;
-        w.write_bits(0x0, 1)?; // no color cache
-        write_single_entry_huffman_tree(w, 2)?;
-        for _ in 0..4 {
-            write_single_entry_huffman_tree(w, 0)?;
-        }
-    }
-
-    // transforms done
-    w.write_bits(0x0, 1)?;
 
     // expand to ARGB (alpha in the most significant byte)
-    let mut argb: Vec<u32> = match color {
+    let argb: Vec<u32> = match color {
         ColorType::L8 => data
             .iter()
             .map(|&l| u32::from_be_bytes([255, l, l, l]))
@@ -379,37 +366,134 @@ pub(crate) fn encode_frame_lossless<W: Write>(
             .collect(),
     };
 
-    // compute subtract green transform
-    for pixel in &mut argb {
-        *pixel = subtract_green(*pixel);
+    let width = width as usize;
+    let spatial = Transforms::Spatial {
+        predictor: params.use_predictor_transform,
+    };
+    match Palette::new(&argb).filter(Palette::is_worth_trying) {
+        None => write_image(w, argb, width, spatial)?,
+        Some(palette) => {
+            // Color indexing usually wins, but not always: for example on
+            // smooth gradients with many shades the predictor can do better.
+            // Encode both and keep the smaller.
+            let encode = |argb: Vec<u32>, transforms: Transforms<'_>| -> io::Result<Vec<u8>> {
+                let mut body = BitWriter {
+                    writer: Vec::new(),
+                    buffer: 0,
+                    nbits: 0,
+                };
+                write_image(&mut body, argb, width, transforms)?;
+                body.flush()?;
+                Ok(body.writer)
+            };
+            let spatial = encode(argb.clone(), spatial)?;
+            let indexed = encode(argb, Transforms::ColorIndexing(&palette))?;
+            let body = if indexed.len() <= spatial.len() {
+                indexed
+            } else {
+                spatial
+            };
+            // The header is 40 bits, or empty with implicit dimensions, so the
+            // body starts on a byte boundary.
+            debug_assert_eq!(w.nbits % 8, 0);
+            w.flush()?;
+            w.writer.write_all(&body)?;
+        }
     }
 
-    // compute predictor transform
-    if params.use_predictor_transform {
-        let width = width as usize;
-        for y in (1..height as usize).rev() {
-            let (prev, current) = argb[(y - 1) * width..][..width * 2].split_at_mut(width);
-            for (c, &p) in current.iter_mut().zip(prev.iter()) {
-                *c = sub_pixels(*c, p);
+    w.flush()?;
+    Ok(())
+}
+
+/// The transforms applied to an image before entropy coding.
+enum Transforms<'a> {
+    /// Color indexing with this palette.
+    ColorIndexing(&'a Palette),
+    /// Subtract green, then optionally a predictor transform.
+    Spatial { predictor: bool },
+}
+
+/// Writes the transforms and the entropy-coded pixels of the ARGB image `argb`,
+/// `width` pixels wide, after the image header.
+fn write_image<W: Write>(
+    w: &mut BitWriter<W>,
+    mut argb: Vec<u32>,
+    mut width: usize,
+    transforms: Transforms<'_>,
+) -> io::Result<()> {
+    match transforms {
+        Transforms::ColorIndexing(palette) => {
+            // color indexing transform
+            w.write_bits(0b111, 3)?;
+            w.write_bits(palette.len() as u64 - 1, 8)?;
+            // The color table is an image of its own, one row high.
+            write_entropy_coded_image(w, &palette.delta_coded(), palette.len(), false)?;
+
+            argb = palette.index(&argb, width);
+            width = palette.packed_width(width);
+        }
+        Transforms::Spatial { predictor } => {
+            // subtract green transform
+            w.write_bits(0b101, 3)?;
+
+            // predictor transform
+            if predictor {
+                w.write_bits(0b111001, 6)?;
+                w.write_bits(0x0, 1)?; // no color cache
+                write_single_entry_huffman_tree(w, 2)?;
+                for _ in 0..4 {
+                    write_single_entry_huffman_tree(w, 0)?;
+                }
+            }
+
+            // compute subtract green transform
+            for pixel in &mut argb {
+                *pixel = subtract_green(*pixel);
+            }
+
+            // compute predictor transform
+            if predictor {
+                let height = argb.len() / width;
+                for y in (1..height).rev() {
+                    let (prev, current) = argb[(y - 1) * width..][..width * 2].split_at_mut(width);
+                    for (c, &p) in current.iter_mut().zip(prev.iter()) {
+                        *c = sub_pixels(*c, p);
+                    }
+                }
+                for i in (1..width).rev() {
+                    argb[i] = sub_pixels(argb[i], argb[i - 1]);
+                }
+                argb[0] = sub_pixels(argb[0], 0xff00_0000);
             }
         }
-        for i in (1..width).rev() {
-            argb[i] = sub_pixels(argb[i], argb[i - 1]);
-        }
-        argb[0] = sub_pixels(argb[0], 0xff00_0000);
     }
 
+    // transforms done
+    w.write_bits(0x0, 1)?;
+
+    write_entropy_coded_image(w, &argb, width, true)
+}
+
+/// Writes an entropy-coded image: its color cache size, the (absent) meta
+/// prefix codes if it is the main image, its prefix codes and its pixels.
+/// `width` is the width of `argb`, which plane distance codes depend on.
+fn write_entropy_coded_image<W: Write>(
+    w: &mut BitWriter<W>,
+    argb: &[u32],
+    width: usize,
+    is_main_image: bool,
+) -> io::Result<()> {
     // Parse into literals and backward references with each strategy and keep
     // the one that encodes smallest. Like libwebp, compare them without color
     // cache, then pick the best cache size for the winner only.
     let Parsed {
         refs,
         histogram: histogram_without_cache,
-    } = [tokenize_runs(&argb), parse_lz77(&argb, width as usize)]
+    } = [tokenize_runs(argb), parse_lz77(argb, width)]
         .into_iter()
         .min_by_key(|parsed| parsed.histogram.cost())
         .unwrap();
-    let mut histograms = histograms_for_cache_sizes(&refs, &argb, &histogram_without_cache);
+    let mut histograms = histograms_for_cache_sizes(&refs, argb, &histogram_without_cache);
     let cache_bits = histograms
         .iter()
         .enumerate()
@@ -422,7 +506,7 @@ pub(crate) fn encode_frame_lossless<W: Write>(
         .unwrap()
         .0;
     let histogram = histograms.swap_remove(cache_bits);
-    debug_assert!(histogram == Histogram::from_refs(&refs, &argb, cache_bits as u8));
+    debug_assert!(histogram == Histogram::from_refs(&refs, argb, cache_bits as u8));
     let cache_bits = cache_bits as u8;
 
     // color cache
@@ -434,18 +518,17 @@ pub(crate) fn encode_frame_lossless<W: Write>(
     }
 
     // meta-huffman codes
-    w.write_bits(0x0, 1)?;
+    if is_main_image {
+        w.write_bits(0x0, 1)?;
+    }
 
     // compute and write huffman codes
     let codes = PrefixCodes::write(w, &histogram)?;
 
     // write image data
-    for_each_symbol(&refs, &argb, cache_bits, |symbol| {
+    for_each_symbol(&refs, argb, cache_bits, |symbol| {
         codes.write_symbol(w, symbol)
-    })?;
-
-    w.flush()?;
-    Ok(())
+    })
 }
 
 #[cfg(test)]
