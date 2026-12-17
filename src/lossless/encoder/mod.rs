@@ -2,7 +2,7 @@ use std::io::{self, Write};
 
 use crate::{ColorType, EncodingError};
 use backward_refs::{tokenize_runs, Segment};
-use color_indexing::Palette;
+use color_indexing::{Palette, MAX_PALETTE_SIZE};
 use huffman::{write_huffman_tree, write_single_entry_huffman_tree};
 
 mod backward_refs;
@@ -232,6 +232,59 @@ pub struct EncoderParams {
 /// Highest value of [`EncoderParams::lossless_effort`].
 const MAX_LOSSLESS_EFFORT: u8 = 9;
 
+/// When images with at most 256 colors use color indexing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ColorIndexing {
+    /// Palettes of up to this many colors are used without trying the
+    /// encoding without them.
+    direct_up_to: usize,
+    /// Larger palettes, of up to this many colors, are tried: the image is
+    /// encoded with and without them, keeping the smaller encoding.
+    try_up_to: usize,
+    /// Whether to leave out of the tries the palettes of more than 16 gray
+    /// levels, where indexing amounts to leaving out the predictor (see
+    /// [`Palette::is_worth_trying`]).
+    skip_gray_levels: bool,
+}
+
+/// The encoder settings of one value of [`EncoderParams::lossless_effort`].
+///
+/// | effort | color indexing                                              |
+/// |--------|-------------------------------------------------------------|
+/// | 0      | used for up to 16 colors, never tried                       |
+/// | 1 to 3 | tried for up to 16 colors                                   |
+/// | 4 to 7 | tried for up to 256 colors, except more than 16 gray levels |
+/// | 8, 9   | tried for up to 256 colors                                  |
+///
+/// Trying color indexing encodes the image twice. Used without trying, it
+/// pays off on most images with up to 16 colors, whose indices are packed
+/// several to a pixel, but not on larger palettes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Effort {
+    color_indexing: ColorIndexing,
+}
+
+impl Effort {
+    fn new(lossless_effort: u8) -> Self {
+        assert!(
+            lossless_effort <= MAX_LOSSLESS_EFFORT,
+            "lossless effort must be between 0 and {MAX_LOSSLESS_EFFORT}"
+        );
+        let (direct_up_to, try_up_to, skip_gray_levels) = match lossless_effort {
+            0 => (16, 0, true),
+            1..=3 => (0, 16, true),
+            4..=7 => (0, MAX_PALETTE_SIZE, true),
+            _ => (0, MAX_PALETTE_SIZE, false),
+        };
+        let color_indexing = ColorIndexing {
+            direct_up_to,
+            try_up_to,
+            skip_gray_levels,
+        };
+        Self { color_indexing }
+    }
+}
+
 impl Default for EncoderParams {
     fn default() -> Self {
         Self {
@@ -275,10 +328,7 @@ pub(crate) fn encode_frame_lossless<W: Write>(
         (u64::from(width) * u64::from(height)).saturating_mul(bytes_per_pixel),
         data.len() as u64
     );
-    assert!(
-        params.lossless_effort <= MAX_LOSSLESS_EFFORT,
-        "lossless effort must be between 0 and {MAX_LOSSLESS_EFFORT}"
-    );
+    let effort = Effort::new(params.lossless_effort);
 
     if width == 0 || width > 16384 || height == 0 || height > 16384 {
         return Err(EncodingError::InvalidDimensions);
@@ -317,9 +367,23 @@ pub(crate) fn encode_frame_lossless<W: Write>(
     let spatial = Transforms::Spatial {
         predictor: params.use_predictor_transform,
     };
-    match Palette::new(&argb).filter(Palette::is_worth_trying) {
-        None => write_image(w, argb, width, spatial)?,
-        Some(palette) => {
+    let ColorIndexing {
+        direct_up_to,
+        try_up_to,
+        skip_gray_levels,
+    } = effort.color_indexing;
+    let palette = if direct_up_to.max(try_up_to) > 0 {
+        Palette::new(&argb)
+    } else {
+        None
+    };
+    match palette {
+        Some(palette) if palette.len() <= direct_up_to => {
+            write_image(w, argb, width, Transforms::ColorIndexing(&palette))?;
+        }
+        Some(palette)
+            if palette.len() <= try_up_to && (!skip_gray_levels || palette.is_worth_trying()) =>
+        {
             // Color indexing usually wins, but not always: for example on
             // smooth gradients with many shades the predictor can do better.
             // Encode both and keep the smaller.
@@ -346,6 +410,7 @@ pub(crate) fn encode_frame_lossless<W: Write>(
             w.flush()?;
             w.writer.write_all(&body)?;
         }
+        _ => write_image(w, argb, width, spatial)?,
     }
 
     w.flush()?;
@@ -501,6 +566,68 @@ mod tests {
     fn every_lossless_effort_is_accepted() {
         for effort in 0..=MAX_LOSSLESS_EFFORT {
             assert!(!encode_with_effort(effort).is_empty());
+        }
+    }
+
+    #[test]
+    fn effort_settings_grow_with_effort() {
+        let settings: Vec<ColorIndexing> = (0..=MAX_LOSSLESS_EFFORT)
+            .map(|effort| Effort::new(effort).color_indexing)
+            .collect();
+        for pair in settings.windows(2) {
+            assert!(pair[0].try_up_to <= pair[1].try_up_to, "{pair:?}");
+            assert!(
+                pair[0].skip_gray_levels >= pair[1].skip_gray_levels,
+                "{pair:?}"
+            );
+        }
+        assert_eq!(settings[0].direct_up_to, 16);
+        assert!(settings[1..].iter().all(|s| s.direct_up_to == 0));
+        // The default keeps the settings the encoder had before the parameter.
+        assert_eq!(
+            Effort::new(EncoderParams::default().lossless_effort).color_indexing,
+            ColorIndexing {
+                direct_up_to: 0,
+                try_up_to: MAX_PALETTE_SIZE,
+                skip_gray_levels: true,
+            }
+        );
+    }
+
+    #[test]
+    fn every_lossless_effort_roundtrips() {
+        // Few colors, so that color indexing is tried, plus a row of gray
+        // levels only, which effort 9 alone indexes.
+        let (width, height) = (37, 23);
+        let colors = [[255, 0, 0, 255], [0, 200, 0, 255], [9, 9, 9, 0]];
+        let mut images: Vec<Vec<u8>> = vec![(0..width * height)
+            .flat_map(|i| colors[(i * 7 / 5) % 3])
+            .collect()];
+        images.push(
+            (0..width * height)
+                .flat_map(|i| {
+                    let level = (i % 40) as u8 * 6;
+                    [level, level, level, 255]
+                })
+                .collect(),
+        );
+        for rgba in &images {
+            for effort in 0..=MAX_LOSSLESS_EFFORT {
+                let mut webp = Vec::new();
+                let mut encoder = crate::WebPEncoder::new(&mut webp);
+                encoder.set_params(EncoderParams {
+                    lossless_effort: effort,
+                    ..EncoderParams::default()
+                });
+                encoder
+                    .encode(rgba, width as u32, height as u32, ColorType::Rgba8)
+                    .unwrap();
+
+                let mut decoder = crate::WebPDecoder::new(std::io::Cursor::new(webp)).unwrap();
+                let mut decoded = vec![0; decoder.output_buffer_size().unwrap()];
+                decoder.read_image(&mut decoded).unwrap();
+                assert_eq!(&decoded, rgba, "effort {effort}");
+            }
         }
     }
 
