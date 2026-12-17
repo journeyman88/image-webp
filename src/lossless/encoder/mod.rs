@@ -4,7 +4,7 @@ use crate::{ColorType, EncodingError};
 use backward_refs::{tokenize_runs, Segment};
 use cross_color::{apply_cross_color_transform, Multipliers};
 use huffman::write_huffman_tree;
-use predictor::apply_predictor_transform;
+use predictor::{apply_predictor_transform, ALL_MODES, COMMON_MODES, SELECT_MODE};
 
 mod backward_refs;
 mod cross_color;
@@ -248,6 +248,49 @@ pub struct EncoderParams {
 /// Highest value of [`EncoderParams::lossless_effort`].
 const MAX_LOSSLESS_EFFORT: u8 = 9;
 
+/// The encoder settings of one value of [`EncoderParams::lossless_effort`].
+///
+/// | effort | predictor modes tried         | color transform |
+/// |--------|-------------------------------|-----------------|
+/// | 0      | select only                   | no              |
+/// | 1, 2   | select only                   | yes             |
+/// | 3, 4   | left, top, select, gradient   | yes             |
+/// | 5 to 9 | all 14                        | yes             |
+///
+/// The predictor modes apply when [`EncoderParams::use_predictor_transform`]
+/// is set. A single mode is used without evaluating it, which saves most of
+/// the time of the predictor transform; fewer modes to evaluate save part of
+/// it. The color transform takes about a third of the encoding time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Effort {
+    /// The predictor modes each block chooses from, in increasing order.
+    predictor_modes: &'static [u8],
+    /// Whether to search for a color transform.
+    color_transform: bool,
+}
+
+impl Effort {
+    /// # Panics
+    ///
+    /// Panics if `lossless_effort` is above [`MAX_LOSSLESS_EFFORT`].
+    fn new(lossless_effort: u8) -> Self {
+        assert!(
+            lossless_effort <= MAX_LOSSLESS_EFFORT,
+            "lossless effort must be between 0 and {MAX_LOSSLESS_EFFORT}"
+        );
+        let (predictor_modes, color_transform) = match lossless_effort {
+            0 => (SELECT_MODE, false),
+            1 | 2 => (SELECT_MODE, true),
+            3 | 4 => (COMMON_MODES, true),
+            _ => (ALL_MODES, true),
+        };
+        Self {
+            predictor_modes,
+            color_transform,
+        }
+    }
+}
+
 impl Default for EncoderParams {
     fn default() -> Self {
         Self {
@@ -291,10 +334,7 @@ pub(crate) fn encode_frame_lossless<W: Write>(
         (u64::from(width) * u64::from(height)).saturating_mul(bytes_per_pixel),
         data.len() as u64
     );
-    assert!(
-        params.lossless_effort <= MAX_LOSSLESS_EFFORT,
-        "lossless effort must be between 0 and {MAX_LOSSLESS_EFFORT}"
-    );
+    let effort = Effort::new(params.lossless_effort);
 
     if width == 0 || width > 16384 || height == 0 || height > 16384 {
         return Err(EncodingError::InvalidDimensions);
@@ -340,7 +380,8 @@ pub(crate) fn encode_frame_lossless<W: Write>(
 
     // predictor transform
     if params.use_predictor_transform {
-        let modes = apply_predictor_transform(&mut argb, width, PREDICTOR_BITS);
+        let modes =
+            apply_predictor_transform(&mut argb, width, PREDICTOR_BITS, effort.predictor_modes);
         w.write_bits(0b001, 3)?;
         w.write_bits(u64::from(PREDICTOR_BITS - 2), 3)?;
         w.write_bits(0x0, 1)?; // no color cache
@@ -348,7 +389,11 @@ pub(crate) fn encode_frame_lossless<W: Write>(
     }
 
     // color transform, applied to the residuals of the predictor
-    let multipliers = apply_cross_color_transform(&mut argb, width, CROSS_COLOR_BITS);
+    let multipliers = if effort.color_transform {
+        apply_cross_color_transform(&mut argb, width, CROSS_COLOR_BITS)
+    } else {
+        Vec::new()
+    };
     // Blocks without multipliers are left unchanged: if none has any, the
     // transform is omitted.
     if multipliers.iter().any(|&m| m != Multipliers::default()) {
@@ -455,6 +500,72 @@ mod tests {
     #[should_panic(expected = "lossless effort")]
     fn lossless_effort_above_the_maximum_panics() {
         encode_with_effort(MAX_LOSSLESS_EFFORT + 1);
+    }
+
+    #[test]
+    fn effort_settings_grow_with_effort() {
+        let settings: Vec<Effort> = (0..=MAX_LOSSLESS_EFFORT).map(Effort::new).collect();
+        for pair in settings.windows(2) {
+            // Each level either adds the color transform, or tries more
+            // predictor modes with the color transform kept.
+            let more_modes = pair[0]
+                .predictor_modes
+                .iter()
+                .all(|mode| pair[1].predictor_modes.contains(mode));
+            assert!(
+                (!pair[0].color_transform && pair[1].color_transform)
+                    || (more_modes && pair[0].color_transform <= pair[1].color_transform),
+                "{pair:?}"
+            );
+        }
+        // The default keeps the settings the encoder had before the parameter.
+        assert_eq!(
+            Effort::new(EncoderParams::default().lossless_effort),
+            Effort {
+                predictor_modes: ALL_MODES,
+                color_transform: true,
+            }
+        );
+    }
+
+    #[test]
+    fn every_lossless_effort_roundtrips() {
+        // A gradient with noise and correlated channels, so that the predictor
+        // and the color transform both have work to do.
+        let (width, height) = (40u32, 24u32);
+        let mut state = 0x2545_f491u32;
+        let rgba: Vec<u8> = (0..width * height)
+            .flat_map(|pos| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                let (x, y) = (pos % width, pos / width);
+                let green = (x * 5 + y * 3 + (state & 7)) as u8;
+                let red = green.wrapping_add((state >> 8) as u8 & 3);
+                let blue = green.wrapping_mul(2).wrapping_add((state >> 16) as u8 & 3);
+                [red, green, blue, 255 - (state >> 24) as u8 % 4]
+            })
+            .collect();
+        for lossless_effort in 0..=MAX_LOSSLESS_EFFORT {
+            for use_predictor_transform in [false, true] {
+                let params = EncoderParams {
+                    lossless_effort,
+                    use_predictor_transform,
+                    ..EncoderParams::default()
+                };
+                let mut webp = Vec::new();
+                let mut encoder = crate::WebPEncoder::new(&mut webp);
+                encoder.set_params(params);
+                encoder
+                    .encode(&rgba, width, height, ColorType::Rgba8)
+                    .unwrap();
+
+                let mut decoder = crate::WebPDecoder::new(std::io::Cursor::new(webp)).unwrap();
+                let mut decoded = vec![0; decoder.output_buffer_size().unwrap()];
+                decoder.read_image(&mut decoded).unwrap();
+                assert_eq!(decoded, rgba, "effort {lossless_effort}");
+            }
+        }
     }
 
     #[test]
