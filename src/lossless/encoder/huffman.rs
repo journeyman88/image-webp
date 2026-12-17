@@ -11,14 +11,6 @@ const MAX_CODE_LENGTH_CODE_LENGTH: u8 = 7;
 /// Length repeated by code 16 before any non-zero code length is written.
 const DEFAULT_CODE_LENGTH: u8 = 8;
 
-/// Writes a simple prefix code with a single symbol, which costs no bits to use.
-pub(crate) fn write_single_entry_huffman_tree<W: Write>(
-    w: &mut BitWriter<W>,
-    symbol: u8,
-) -> io::Result<()> {
-    write_simple_code(w, &[symbol])
-}
-
 /// Writes a simple prefix code with one or two symbols.
 ///
 /// Two symbols must be in increasing order: the smaller one gets code 0. Decoders

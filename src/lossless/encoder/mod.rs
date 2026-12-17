@@ -4,14 +4,32 @@ use crate::{ColorType, EncodingError};
 use backward_refs::{tokenize_runs, BackwardRef, BackwardRefs, Parsed};
 use color_cache::{for_each_symbol, histograms_for_cache_sizes, visit_symbols, Symbol};
 use color_indexing::Palette;
-use huffman::{huffman_cost, write_huffman_tree, write_single_entry_huffman_tree};
+use cross_color::{apply_cross_color_transform, Multipliers};
+use huffman::{huffman_cost, write_huffman_tree};
 use lz77::parse_lz77;
+use predictor::apply_predictor_transform;
 
 mod backward_refs;
 mod color_cache;
 mod color_indexing;
+mod cross_color;
+mod entropy;
 mod huffman;
 mod lz77;
+mod predictor;
+
+/// Size of the blocks of the predictor transform, in bits: each block of
+/// `1 << PREDICTOR_BITS` by `1 << PREDICTOR_BITS` pixels has its own predictor.
+///
+/// Measured on the test images, with `CROSS_COLOR_BITS` at 3: 2 is about 0.3%
+/// smaller than 3 and 0.7% smaller than 4, for about 5% more encoding time
+/// per step.
+const PREDICTOR_BITS: u8 = 2;
+/// Size of the blocks of the color transform, in bits.
+///
+/// Measured on the test images: 3 is about 0.2% smaller than 2, 1.4% smaller
+/// than 4 and 2.5% smaller than 5.
+const CROSS_COLOR_BITS: u8 = 3;
 
 struct BitWriter<W> {
     writer: W,
@@ -345,7 +363,6 @@ pub(crate) fn encode_frame_lossless<W: Write>(
         w.write_bits(u64::from(is_alpha), 1)?; // alpha used
         w.write_bits(0x0, 3)?; // version
     }
-
     // expand to ARGB (alpha in the most significant byte)
     let argb: Vec<u32> = match color {
         ColorType::L8 => data
@@ -365,8 +382,8 @@ pub(crate) fn encode_frame_lossless<W: Write>(
             .map(|p| u32::from_be_bytes([p[3], p[0], p[1], p[2]]))
             .collect(),
     };
-
     let width = width as usize;
+
     let spatial = Transforms::Spatial {
         predictor: params.use_predictor_transform,
     };
@@ -409,7 +426,8 @@ pub(crate) fn encode_frame_lossless<W: Write>(
 enum Transforms<'a> {
     /// Color indexing with this palette.
     ColorIndexing(&'a Palette),
-    /// Subtract green, then optionally a predictor transform.
+    /// Subtract green, then optionally a predictor transform, then a color
+    /// transform.
     Spatial { predictor: bool },
 }
 
@@ -433,37 +451,35 @@ fn write_image<W: Write>(
             width = palette.packed_width(width);
         }
         Transforms::Spatial { predictor } => {
+            // Transforms are written in the order the encoder applies them;
+            // the decoder undoes them in reverse.
+
             // subtract green transform
             w.write_bits(0b101, 3)?;
-
-            // predictor transform
-            if predictor {
-                w.write_bits(0b111001, 6)?;
-                w.write_bits(0x0, 1)?; // no color cache
-                write_single_entry_huffman_tree(w, 2)?;
-                for _ in 0..4 {
-                    write_single_entry_huffman_tree(w, 0)?;
-                }
-            }
-
-            // compute subtract green transform
             for pixel in &mut argb {
                 *pixel = subtract_green(*pixel);
             }
 
-            // compute predictor transform
+            // predictor transform
             if predictor {
-                let height = argb.len() / width;
-                for y in (1..height).rev() {
-                    let (prev, current) = argb[(y - 1) * width..][..width * 2].split_at_mut(width);
-                    for (c, &p) in current.iter_mut().zip(prev.iter()) {
-                        *c = sub_pixels(*c, p);
-                    }
-                }
-                for i in (1..width).rev() {
-                    argb[i] = sub_pixels(argb[i], argb[i - 1]);
-                }
-                argb[0] = sub_pixels(argb[0], 0xff00_0000);
+                let modes = apply_predictor_transform(&mut argb, width, PREDICTOR_BITS);
+                w.write_bits(0b001, 3)?;
+                w.write_bits(u64::from(PREDICTOR_BITS - 2), 3)?;
+                let modes_width = width.div_ceil(1 << PREDICTOR_BITS);
+                write_entropy_coded_image(w, &modes, modes_width, false)?;
+            }
+
+            // color transform, applied to the residuals of the predictor
+            let multipliers = apply_cross_color_transform(&mut argb, width, CROSS_COLOR_BITS);
+            // Blocks without multipliers are left unchanged: if none has any,
+            // the transform is omitted.
+            if multipliers.iter().any(|&m| m != Multipliers::default()) {
+                w.write_bits(0b011, 3)?;
+                w.write_bits(u64::from(CROSS_COLOR_BITS - 2), 3)?;
+                let multipliers: Vec<u32> =
+                    multipliers.into_iter().map(Multipliers::to_argb).collect();
+                let multipliers_width = width.div_ceil(1 << CROSS_COLOR_BITS);
+                write_entropy_coded_image(w, &multipliers, multipliers_width, false)?;
             }
         }
     }
