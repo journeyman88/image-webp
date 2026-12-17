@@ -5,7 +5,7 @@ use backward_refs::{tokenize_runs, BackwardRef, BackwardRefs, Parsed};
 use color_cache::{
     for_each_symbol, histograms_for_cache_sizes, visit_symbols, Symbol, MAX_CACHE_BITS,
 };
-use color_indexing::Palette;
+use color_indexing::{Palette, MAX_PALETTE_SIZE};
 use cross_color::{apply_cross_color_transform, Multipliers};
 use huffman::{huffman_cost, write_huffman_tree};
 use lz77::{parse_lz77, Lz77Params};
@@ -320,31 +320,54 @@ pub struct EncoderParams {
 /// Highest value of [`EncoderParams::lossless_effort`].
 const MAX_LOSSLESS_EFFORT: u8 = 9;
 
+/// When images with at most 256 colors use color indexing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ColorIndexing {
+    /// Palettes of up to this many colors are used without trying the
+    /// encoding without them.
+    direct_up_to: usize,
+    /// Larger palettes, of up to this many colors, are tried: the image is
+    /// encoded with and without them, keeping the smaller encoding.
+    try_up_to: usize,
+    /// Whether to leave out of the tries the palettes of more than 16 gray
+    /// levels, where indexing amounts to leaving out the predictor (see
+    /// [`Palette::is_worth_trying`]).
+    skip_gray_levels: bool,
+}
+
 /// The encoder settings of one value of [`EncoderParams::lossless_effort`].
 ///
-/// | effort | parsing                    | color cache |
-/// |--------|----------------------------|-------------|
-/// | 0      | runs only                  | no          |
-/// | 1      | LZ77, left and above only  | no          |
-/// | 2      | LZ77, left and above only  | yes         |
-/// | 3      | LZ77, chain 1, lazy        | yes         |
-/// | 4      | LZ77, chain 4, lazy        | yes         |
-/// | 5      | LZ77, chain 12, lazy       | yes         |
-/// | 6      | LZ77, chain 24, lazy       | yes         |
-/// | 7      | LZ77, chain 32, lazy       | yes         |
-/// | 8      | LZ77, chain 48, lazy       | yes         |
-/// | 9      | LZ77, chain 64, lazy       | yes         |
+/// | effort | parsing                    | color cache | color indexing                              |
+/// |--------|----------------------------|-------------|---------------------------------------------|
+/// | 0      | runs only                  | no          | used up to 16 colors, never tried           |
+/// | 1      | LZ77, left and above only  | no          | tried up to 16 colors                       |
+/// | 2      | LZ77, left and above only  | yes         | tried up to 16 colors                       |
+/// | 3      | LZ77, chain 1, lazy        | yes         | tried up to 16 colors                       |
+/// | 4      | LZ77, chain 4, lazy        | yes         | tried up to 256 colors, except gray levels  |
+/// | 5      | LZ77, chain 12, lazy       | yes         | tried up to 256 colors, except gray levels  |
+/// | 6      | LZ77, chain 24, lazy       | yes         | tried up to 256 colors, except gray levels  |
+/// | 7      | LZ77, chain 32, lazy       | yes         | tried up to 256 colors, except gray levels  |
+/// | 8      | LZ77, chain 48, lazy       | yes         | tried up to 256 colors                      |
+/// | 9      | LZ77, chain 64, lazy       | yes         | tried up to 256 colors                      |
 ///
-/// Each step was chosen on the test images for the best size reduction per
-/// unit of encoding time. The color cache costs little time for its gain, so
-/// it is only left out of the fastest settings; caches smaller than the
-/// largest barely save time. Chains longer than 64 found no smaller output.
+/// Each parsing step was chosen on the test images for the best size
+/// reduction per unit of encoding time. The color cache costs little time for
+/// its gain, so it is only left out of the fastest settings; caches smaller
+/// than the largest barely save time. Chains longer than 64 found no smaller
+/// output.
+///
+/// Trying color indexing encodes the image twice. Used without trying, it
+/// pays off on most images with up to 16 colors, whose indices are packed
+/// several to a pixel, but not on larger palettes. "Gray levels" are palettes
+/// of more than 16 gray levels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Effort {
     /// LZ77 parsing, tried besides the run-length parsing; `None` for runs only.
     lz77: Option<Lz77Params>,
     /// Largest color cache tried, in bits; 0 for no color cache.
     max_cache_bits: u8,
+    /// When images with at most 256 colors use color indexing.
+    color_indexing: ColorIndexing,
 }
 
 impl Effort {
@@ -371,9 +394,21 @@ impl Effort {
             8 => (lz77(48, true), MAX_CACHE_BITS),
             _ => (lz77(64, true), MAX_CACHE_BITS),
         };
+        let (direct_up_to, try_up_to, skip_gray_levels) = match lossless_effort {
+            0 => (16, 0, true),
+            1..=3 => (0, 16, true),
+            4..=7 => (0, MAX_PALETTE_SIZE, true),
+            _ => (0, MAX_PALETTE_SIZE, false),
+        };
+        let color_indexing = ColorIndexing {
+            direct_up_to,
+            try_up_to,
+            skip_gray_levels,
+        };
         Self {
             lz77,
             max_cache_bits,
+            color_indexing,
         }
     }
 }
@@ -459,9 +494,23 @@ pub(crate) fn encode_frame_lossless<W: Write>(
     let spatial = Transforms::Spatial {
         predictor: params.use_predictor_transform,
     };
-    match Palette::new(&argb).filter(Palette::is_worth_trying) {
-        None => write_image(w, argb, width, spatial, &effort)?,
-        Some(palette) => {
+    let ColorIndexing {
+        direct_up_to,
+        try_up_to,
+        skip_gray_levels,
+    } = effort.color_indexing;
+    let palette = if direct_up_to.max(try_up_to) > 0 {
+        Palette::new(&argb)
+    } else {
+        None
+    };
+    match palette {
+        Some(palette) if palette.len() <= direct_up_to => {
+            write_image(w, argb, width, Transforms::ColorIndexing(&palette), &effort)?;
+        }
+        Some(palette)
+            if palette.len() <= try_up_to && (!skip_gray_levels || palette.is_worth_trying()) =>
+        {
             // Color indexing usually wins, but not always: for example on
             // smooth gradients with many shades the predictor can do better.
             // Encode both and keep the smaller.
@@ -488,6 +537,7 @@ pub(crate) fn encode_frame_lossless<W: Write>(
             w.flush()?;
             w.writer.write_all(&body)?;
         }
+        _ => write_image(w, argb, width, spatial, &effort)?,
     }
 
     w.flush()?;
@@ -674,7 +724,14 @@ mod tests {
             assert!(chain(pair[0]) <= chain(pair[1]), "{pair:?}");
             assert!(pair[0].max_cache_bits <= pair[1].max_cache_bits, "{pair:?}");
             assert_ne!(pair[0], pair[1]);
+            let [a, b] = [pair[0].color_indexing, pair[1].color_indexing];
+            assert!(a.try_up_to <= b.try_up_to, "{pair:?}");
+            assert!(a.skip_gray_levels >= b.skip_gray_levels, "{pair:?}");
         }
+        assert_eq!(settings[0].color_indexing.direct_up_to, 16);
+        assert!(settings[1..]
+            .iter()
+            .all(|s| s.color_indexing.direct_up_to == 0));
         // The default keeps the settings the encoder had before the parameter.
         assert_eq!(
             Effort::new(EncoderParams::default().lossless_effort),
@@ -684,6 +741,11 @@ mod tests {
                     lazy_matching: true
                 }),
                 max_cache_bits: MAX_CACHE_BITS,
+                color_indexing: ColorIndexing {
+                    direct_up_to: 0,
+                    try_up_to: MAX_PALETTE_SIZE,
+                    skip_gray_levels: true,
+                },
             }
         );
     }
@@ -701,24 +763,50 @@ mod tests {
                 (state % 7) as u8 * 40
             })
             .collect();
-        let rgba: Vec<u8> = (0..height)
+        let rows: Vec<u8> = (0..height)
             .flat_map(|y| row.iter().map(move |&v| if y % 5 == 0 { v / 2 } else { v }))
             .collect();
-        for effort in 0..=MAX_LOSSLESS_EFFORT {
-            let mut webp = Vec::new();
-            let mut encoder = crate::WebPEncoder::new(&mut webp);
-            encoder.set_params(EncoderParams {
-                lossless_effort: effort,
-                ..EncoderParams::default()
-            });
-            encoder
-                .encode(&rgba, width, height, ColorType::Rgba8)
-                .unwrap();
+        let mut images = vec![(width, height, rows)];
 
-            let mut decoder = crate::WebPDecoder::new(std::io::Cursor::new(webp)).unwrap();
-            let mut decoded = vec![0; decoder.output_buffer_size().unwrap()];
-            decoder.read_image(&mut decoded).unwrap();
-            assert_eq!(decoded, rgba, "effort {effort}");
+        // Few colors, so that color indexing is tried, plus gray levels only,
+        // which effort 8 and above alone try to index.
+        let (width, height) = (37, 23);
+        let colors = [[255, 0, 0, 255], [0, 200, 0, 255], [9, 9, 9, 0]];
+        images.push((
+            width,
+            height,
+            (0..width * height)
+                .flat_map(|i| colors[(i * 7 / 5) as usize % 3])
+                .collect(),
+        ));
+        images.push((
+            width,
+            height,
+            (0..width * height)
+                .flat_map(|i| {
+                    let level = (i % 40) as u8 * 6;
+                    [level, level, level, 255]
+                })
+                .collect(),
+        ));
+
+        for (width, height, rgba) in &images {
+            for effort in 0..=MAX_LOSSLESS_EFFORT {
+                let mut webp = Vec::new();
+                let mut encoder = crate::WebPEncoder::new(&mut webp);
+                encoder.set_params(EncoderParams {
+                    lossless_effort: effort,
+                    ..EncoderParams::default()
+                });
+                encoder
+                    .encode(rgba, *width, *height, ColorType::Rgba8)
+                    .unwrap();
+
+                let mut decoder = crate::WebPDecoder::new(std::io::Cursor::new(webp)).unwrap();
+                let mut decoded = vec![0; decoder.output_buffer_size().unwrap()];
+                decoder.read_image(&mut decoded).unwrap();
+                assert_eq!(&decoded, rgba, "effort {effort}");
+            }
         }
     }
 
