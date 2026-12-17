@@ -137,7 +137,7 @@ impl Histogram {
 
 /// Code lengths and bit-reversed codes of one prefix code.
 ///
-/// A code written as a single-entry tree keeps all lengths at zero, so its
+/// A code with at most one used symbol keeps all lengths at zero, so its
 /// symbol costs no bits when written.
 struct PrefixCode<const N: usize> {
     lengths: [u8; N],
@@ -251,11 +251,11 @@ pub(crate) fn encode_frame_lossless<W: Write>(
         nbits: 0,
     };
 
-    let (is_color, is_alpha, bytes_per_pixel) = match color {
-        ColorType::L8 => (false, false, 1),
-        ColorType::La8 => (false, true, 2),
-        ColorType::Rgb8 => (true, false, 3),
-        ColorType::Rgba8 => (true, true, 4),
+    let (is_alpha, bytes_per_pixel) = match color {
+        ColorType::L8 => (false, 1),
+        ColorType::La8 => (true, 2),
+        ColorType::Rgb8 => (false, 3),
+        ColorType::Rgba8 => (true, 4),
     };
 
     assert_eq!(
@@ -347,36 +347,15 @@ pub(crate) fn encode_frame_lossless<W: Write>(
     let mut red = PrefixCode::<256>::new();
     let mut blue = PrefixCode::<256>::new();
     let mut alpha = PrefixCode::<256>::new();
-    let distance = PrefixCode::<NUM_DISTANCE_SYMBOLS>::new();
+    let mut distance = PrefixCode::<NUM_DISTANCE_SYMBOLS>::new();
 
+    // Channels that are constant (red and blue of gray images, alpha of opaque
+    // ones) have a single symbol, which is written as a zero-cost simple code.
     green.write_tree(w, &histogram.green)?;
-    if is_color {
-        red.write_tree(w, &histogram.red)?;
-        blue.write_tree(w, &histogram.blue)?;
-    } else {
-        // Gray pixels have red == blue == green, so both are 0 after subtract green.
-        write_single_entry_huffman_tree(w, 0)?;
-        write_single_entry_huffman_tree(w, 0)?;
-    }
-    if is_alpha {
-        alpha.write_tree(w, &histogram.alpha)?;
-    } else if params.use_predictor_transform {
-        write_single_entry_huffman_tree(w, 0)?;
-    } else {
-        write_single_entry_huffman_tree(w, 255)?;
-    }
-
-    // The writer cannot emit a full distance tree yet, so all copies must share
-    // a single distance symbol. Symbol 1 is the previous pixel; it is also
-    // written when there are no copies at all.
-    let mut used_distance_symbols =
-        (0..NUM_DISTANCE_SYMBOLS).filter(|&s| histogram.distance[s] > 0);
-    let distance_symbol = used_distance_symbols.next().unwrap_or(1);
-    assert!(
-        used_distance_symbols.next().is_none(),
-        "multiple distance symbols are not supported yet"
-    );
-    write_single_entry_huffman_tree(w, distance_symbol as u8)?;
+    red.write_tree(w, &histogram.red)?;
+    blue.write_tree(w, &histogram.blue)?;
+    alpha.write_tree(w, &histogram.alpha)?;
+    distance.write_tree(w, &histogram.distance)?;
 
     // write image data
     write_segments(
