@@ -1,9 +1,10 @@
 use std::io::{self, Write};
-use std::slice::ChunksExact;
 
 use crate::{ColorType, EncodingError};
+use backward_refs::{tokenize_runs, Segment};
 use huffman::{write_huffman_tree, write_single_entry_huffman_tree};
 
+mod backward_refs;
 mod huffman;
 
 struct BitWriter<W> {
@@ -50,64 +51,157 @@ impl<W: Write> BitWriter<W> {
     }
 }
 
-const fn length_to_symbol(len: u16) -> (u16, u8) {
-    let len = len - 1;
-    let highest_bit = len.ilog2() as u16;
-    let second_highest_bit = (len >> (highest_bit - 1)) & 1;
+/// Number of length prefix symbols, stored in the green alphabet after the 256 literals.
+const NUM_LENGTH_SYMBOLS: usize = 24;
+/// Size of the green alphabet (without color cache): literals plus length prefix symbols.
+const NUM_GREEN_SYMBOLS: usize = 256 + NUM_LENGTH_SYMBOLS;
+/// Size of the distance alphabet.
+const NUM_DISTANCE_SYMBOLS: usize = 40;
+
+/// Splits a copy length or distance code (>= 1) into its prefix symbol, the
+/// number of extra bits and the value of those extra bits.
+#[inline(always)]
+const fn prefix_encode(value: u32) -> (u16, u8, u32) {
+    if value <= 4 {
+        return ((value - 1) as u16, 0, 0);
+    }
+    let value = value - 1;
+    let highest_bit = value.ilog2();
+    let second_highest_bit = (value >> (highest_bit - 1)) & 1;
     let extra_bits = highest_bit - 1;
     let symbol = 2 * highest_bit + second_highest_bit;
-    (symbol, extra_bits as u8)
+    (
+        symbol as u16,
+        extra_bits as u8,
+        value & ((1 << extra_bits) - 1),
+    )
 }
 
+/// Subtracts two ARGB pixels channel by channel, modulo 256.
 #[inline(always)]
-fn count_run(
-    pixel: &[u8],
-    it: &mut std::iter::Peekable<ChunksExact<u8>>,
-    frequencies1: &mut [u32; 280],
-) {
-    let mut run_length = 0;
-    while run_length < 4096 && it.peek() == Some(&pixel) {
-        run_length += 1;
-        it.next();
+const fn sub_pixels(a: u32, b: u32) -> u32 {
+    // SWAR subtraction: setting the top bit of each byte of `a` and clearing it
+    // in `b` keeps borrows from crossing byte boundaries; the top bits are then
+    // fixed up with a xor.
+    const HIGH_BITS: u32 = 0x8080_8080;
+    ((a | HIGH_BITS).wrapping_sub(b & !HIGH_BITS)) ^ ((a ^ !b) & HIGH_BITS)
+}
+
+/// Applies the subtract green transform to an ARGB pixel: red and blue
+/// become their difference from green, modulo 256.
+#[inline(always)]
+const fn subtract_green(argb: u32) -> u32 {
+    let green = (argb >> 8) & 0xff;
+    // Adding 0x100 to each 16-bit lane before subtracting keeps borrows
+    // inside the lane.
+    let red_blue = ((argb & 0x00ff_00ff) + 0x0100_0100 - (green << 16 | green)) & 0x00ff_00ff;
+    (argb & 0xff00_ff00) | red_blue
+}
+
+/// Symbol frequencies of the five prefix codes of one Huffman group.
+struct Histogram {
+    /// Green literals followed by the length prefix symbols.
+    green: [u32; NUM_GREEN_SYMBOLS],
+    red: [u32; 256],
+    blue: [u32; 256],
+    alpha: [u32; 256],
+    distance: [u32; NUM_DISTANCE_SYMBOLS],
+}
+
+impl Histogram {
+    fn from_segments<'a>(segments: impl Iterator<Item = Segment<'a>>) -> Self {
+        let mut histogram = Self {
+            green: [0; NUM_GREEN_SYMBOLS],
+            red: [0; 256],
+            blue: [0; 256],
+            alpha: [0; 256],
+            distance: [0; NUM_DISTANCE_SYMBOLS],
+        };
+        for segment in segments {
+            for &argb in segment.literals {
+                histogram.alpha[(argb >> 24) as usize] += 1;
+                histogram.red[(argb >> 16) as usize & 0xff] += 1;
+                histogram.green[(argb >> 8) as usize & 0xff] += 1;
+                histogram.blue[argb as usize & 0xff] += 1;
+            }
+            if let Some(backward_ref) = segment.backward_ref {
+                let (length_symbol, _, _) = prefix_encode(u32::from(backward_ref.len));
+                histogram.green[256 + length_symbol as usize] += 1;
+                let (distance_symbol, _, _) = prefix_encode(backward_ref.code);
+                histogram.distance[distance_symbol as usize] += 1;
+            }
+        }
+        histogram
     }
-    if run_length > 0 {
-        if run_length <= 4 {
-            let symbol = 256 + run_length - 1;
-            frequencies1[symbol] += 1;
-        } else {
-            let (symbol, _extra_bits) = length_to_symbol(run_length as u16);
-            frequencies1[256 + symbol as usize] += 1;
+}
+
+/// Code lengths and bit-reversed codes of one prefix code.
+///
+/// A code written as a single-entry tree keeps all lengths at zero, so its
+/// symbol costs no bits when written.
+struct PrefixCode<const N: usize> {
+    lengths: [u8; N],
+    codes: [u16; N],
+}
+
+impl<const N: usize> PrefixCode<N> {
+    const fn new() -> Self {
+        Self {
+            lengths: [0; N],
+            codes: [0; N],
         }
     }
+
+    /// Builds the code from `frequencies` and writes its tree to the bitstream.
+    fn write_tree<W: Write>(
+        &mut self,
+        w: &mut BitWriter<W>,
+        frequencies: &[u32; N],
+    ) -> io::Result<()> {
+        write_huffman_tree(w, frequencies, &mut self.lengths, &mut self.codes)
+    }
+
+    /// Returns the code of `symbol` and its length in bits.
+    #[inline(always)]
+    fn get(&self, symbol: usize) -> (u64, u8) {
+        (u64::from(self.codes[symbol]), self.lengths[symbol])
+    }
 }
 
-#[inline(always)]
-fn write_run<W: Write>(
+/// Writes the entropy-coded pixel stream.
+fn write_segments<'a, W: Write>(
     w: &mut BitWriter<W>,
-    pixel: &[u8],
-    it: &mut std::iter::Peekable<ChunksExact<u8>>,
-    codes1: &[u16; 280],
-    lengths1: &[u8; 280],
+    segments: impl Iterator<Item = Segment<'a>>,
+    green: &PrefixCode<NUM_GREEN_SYMBOLS>,
+    red: &PrefixCode<256>,
+    blue: &PrefixCode<256>,
+    alpha: &PrefixCode<256>,
+    distance: &PrefixCode<NUM_DISTANCE_SYMBOLS>,
 ) -> io::Result<()> {
-    let mut run_length = 0;
-    while run_length < 4096 && it.peek() == Some(&pixel) {
-        run_length += 1;
-        it.next();
-    }
-    if run_length > 0 {
-        if run_length <= 4 {
-            let symbol = 256 + run_length - 1;
-            w.write_bits(u64::from(codes1[symbol]), lengths1[symbol])?;
-        } else {
-            let (symbol, extra_bits) = length_to_symbol(run_length as u16);
-            w.write_bits(
-                u64::from(codes1[256 + symbol as usize]),
-                lengths1[256 + symbol as usize],
-            )?;
-            w.write_bits(
-                (run_length as u64 - 1) & ((1 << extra_bits) - 1),
-                extra_bits,
-            )?;
+    for segment in segments {
+        for &argb in segment.literals {
+            // The four channel codes are at most 15 bits each, so they fit in one write.
+            let (green_code, green_len) = green.get((argb >> 8) as usize & 0xff);
+            let (red_code, red_len) = red.get((argb >> 16) as usize & 0xff);
+            let (blue_code, blue_len) = blue.get(argb as usize & 0xff);
+            let (alpha_code, alpha_len) = alpha.get((argb >> 24) as usize);
+
+            let code = green_code
+                | (red_code << green_len)
+                | (blue_code << (green_len + red_len))
+                | (alpha_code << (green_len + red_len + blue_len));
+            w.write_bits(code, green_len + red_len + blue_len + alpha_len)?;
+        }
+        if let Some(backward_ref) = segment.backward_ref {
+            let (symbol, extra_bits, extra_value) = prefix_encode(u32::from(backward_ref.len));
+            let (symbol_code, symbol_len) = green.get(256 + symbol as usize);
+            w.write_bits(symbol_code, symbol_len)?;
+            w.write_bits(u64::from(extra_value), extra_bits)?;
+
+            let (symbol, extra_bits, extra_value) = prefix_encode(backward_ref.code);
+            let (symbol_code, symbol_len) = distance.get(symbol as usize);
+            w.write_bits(symbol_code, symbol_len)?;
+            w.write_bits(u64::from(extra_value), extra_bits)?;
         }
     }
     Ok(())
@@ -203,169 +297,179 @@ pub(crate) fn encode_frame_lossless<W: Write>(
     // meta-huffman codes
     w.write_bits(0x0, 1)?;
 
-    // expand to RGBA
-    let mut pixels = match color {
-        ColorType::L8 => data.iter().flat_map(|&p| [p, p, p, 255]).collect(),
+    // expand to ARGB (alpha in the most significant byte)
+    let mut argb: Vec<u32> = match color {
+        ColorType::L8 => data
+            .iter()
+            .map(|&l| u32::from_be_bytes([255, l, l, l]))
+            .collect(),
         ColorType::La8 => data
             .chunks_exact(2)
-            .flat_map(|p| [p[0], p[0], p[0], p[1]])
+            .map(|p| u32::from_be_bytes([p[1], p[0], p[0], p[0]]))
             .collect(),
         ColorType::Rgb8 => data
             .chunks_exact(3)
-            .flat_map(|p| [p[0], p[1], p[2], 255])
+            .map(|p| u32::from_be_bytes([255, p[0], p[1], p[2]]))
             .collect(),
-        ColorType::Rgba8 => data.to_vec(),
+        ColorType::Rgba8 => data
+            .chunks_exact(4)
+            .map(|p| u32::from_be_bytes([p[3], p[0], p[1], p[2]]))
+            .collect(),
     };
 
     // compute subtract green transform
-    for pixel in pixels.chunks_exact_mut(4) {
-        pixel[0] = pixel[0].wrapping_sub(pixel[1]);
-        pixel[2] = pixel[2].wrapping_sub(pixel[1]);
+    for pixel in &mut argb {
+        *pixel = subtract_green(*pixel);
     }
 
     // compute predictor transform
     if params.use_predictor_transform {
-        let row_bytes = width as usize * 4;
+        let width = width as usize;
         for y in (1..height as usize).rev() {
-            let (prev, current) =
-                pixels[(y - 1) * row_bytes..][..row_bytes * 2].split_at_mut(row_bytes);
-            for (c, p) in current.iter_mut().zip(prev) {
-                *c = c.wrapping_sub(*p);
+            let (prev, current) = argb[(y - 1) * width..][..width * 2].split_at_mut(width);
+            for (c, &p) in current.iter_mut().zip(prev.iter()) {
+                *c = sub_pixels(*c, p);
             }
         }
-        for i in (4..row_bytes).rev() {
-            pixels[i] = pixels[i].wrapping_sub(pixels[i - 4]);
+        for i in (1..width).rev() {
+            argb[i] = sub_pixels(argb[i], argb[i - 1]);
         }
-        pixels[3] = pixels[3].wrapping_sub(255);
+        argb[0] = sub_pixels(argb[0], 0xff00_0000);
     }
 
-    // compute frequencies
-    let mut frequencies0 = [0u32; 256];
-    let mut frequencies1 = [0u32; 280];
-    let mut frequencies2 = [0u32; 256];
-    let mut frequencies3 = [0u32; 256];
-    let mut it = pixels.chunks_exact(4).peekable();
-    match color {
-        ColorType::L8 => {
-            frequencies0[0] = 1;
-            frequencies2[0] = 1;
-            frequencies3[0] = 1;
-            while let Some(pixel) = it.next() {
-                frequencies1[pixel[1] as usize] += 1;
-                count_run(pixel, &mut it, &mut frequencies1);
-            }
-        }
-        ColorType::La8 => {
-            frequencies0[0] = 1;
-            frequencies2[0] = 1;
-            while let Some(pixel) = it.next() {
-                frequencies1[pixel[1] as usize] += 1;
-                frequencies3[pixel[3] as usize] += 1;
-                count_run(pixel, &mut it, &mut frequencies1);
-            }
-        }
-        ColorType::Rgb8 => {
-            frequencies3[0] = 1;
-            while let Some(pixel) = it.next() {
-                frequencies0[pixel[0] as usize] += 1;
-                frequencies1[pixel[1] as usize] += 1;
-                frequencies2[pixel[2] as usize] += 1;
-                count_run(pixel, &mut it, &mut frequencies1);
-            }
-        }
-        ColorType::Rgba8 => {
-            while let Some(pixel) = it.next() {
-                frequencies0[pixel[0] as usize] += 1;
-                frequencies1[pixel[1] as usize] += 1;
-                frequencies2[pixel[2] as usize] += 1;
-                frequencies3[pixel[3] as usize] += 1;
-                count_run(pixel, &mut it, &mut frequencies1);
-            }
-        }
-    }
+    // parse into literals and backward references
+    let refs = tokenize_runs(&argb);
+
+    let histogram = Histogram::from_segments(refs.segments(&argb));
 
     // compute and write huffman codes
-    let mut lengths0 = [0u8; 256];
-    let mut lengths1 = [0u8; 280];
-    let mut lengths2 = [0u8; 256];
-    let mut lengths3 = [0u8; 256];
-    let mut codes0 = [0u16; 256];
-    let mut codes1 = [0u16; 280];
-    let mut codes2 = [0u16; 256];
-    let mut codes3 = [0u16; 256];
-    write_huffman_tree(w, &frequencies1, &mut lengths1, &mut codes1)?;
+    let mut green = PrefixCode::<NUM_GREEN_SYMBOLS>::new();
+    let mut red = PrefixCode::<256>::new();
+    let mut blue = PrefixCode::<256>::new();
+    let mut alpha = PrefixCode::<256>::new();
+    let distance = PrefixCode::<NUM_DISTANCE_SYMBOLS>::new();
+
+    green.write_tree(w, &histogram.green)?;
     if is_color {
-        write_huffman_tree(w, &frequencies0, &mut lengths0, &mut codes0)?;
-        write_huffman_tree(w, &frequencies2, &mut lengths2, &mut codes2)?;
+        red.write_tree(w, &histogram.red)?;
+        blue.write_tree(w, &histogram.blue)?;
     } else {
+        // Gray pixels have red == blue == green, so both are 0 after subtract green.
         write_single_entry_huffman_tree(w, 0)?;
         write_single_entry_huffman_tree(w, 0)?;
     }
     if is_alpha {
-        write_huffman_tree(w, &frequencies3, &mut lengths3, &mut codes3)?;
+        alpha.write_tree(w, &histogram.alpha)?;
     } else if params.use_predictor_transform {
         write_single_entry_huffman_tree(w, 0)?;
     } else {
         write_single_entry_huffman_tree(w, 255)?;
     }
-    write_single_entry_huffman_tree(w, 1)?;
 
-    // Write image data
-    let mut it = pixels.chunks_exact(4).peekable();
-    match color {
-        ColorType::L8 => {
-            while let Some(pixel) = it.next() {
-                w.write_bits(
-                    u64::from(codes1[pixel[1] as usize]),
-                    lengths1[pixel[1] as usize],
-                )?;
-                write_run(w, pixel, &mut it, &codes1, &lengths1)?;
-            }
-        }
-        ColorType::La8 => {
-            while let Some(pixel) = it.next() {
-                let len1 = lengths1[pixel[1] as usize];
-                let len3 = lengths3[pixel[3] as usize];
+    // The writer cannot emit a full distance tree yet, so all copies must share
+    // a single distance symbol. Symbol 1 is the previous pixel; it is also
+    // written when there are no copies at all.
+    let mut used_distance_symbols =
+        (0..NUM_DISTANCE_SYMBOLS).filter(|&s| histogram.distance[s] > 0);
+    let distance_symbol = used_distance_symbols.next().unwrap_or(1);
+    assert!(
+        used_distance_symbols.next().is_none(),
+        "multiple distance symbols are not supported yet"
+    );
+    write_single_entry_huffman_tree(w, distance_symbol as u8)?;
 
-                let code = u64::from(codes1[pixel[1] as usize])
-                    | (u64::from(codes3[pixel[3] as usize]) << len1);
+    // write image data
+    write_segments(
+        w,
+        refs.segments(&argb),
+        &green,
+        &red,
+        &blue,
+        &alpha,
+        &distance,
+    )?;
 
-                w.write_bits(code, len1 + len3)?;
-                write_run(w, pixel, &mut it, &codes1, &lengths1)?;
-            }
-        }
-        ColorType::Rgb8 => {
-            while let Some(pixel) = it.next() {
-                let len1 = lengths1[pixel[1] as usize];
-                let len0 = lengths0[pixel[0] as usize];
-                let len2 = lengths2[pixel[2] as usize];
+    w.flush()?;
+    Ok(())
+}
 
-                let code = u64::from(codes1[pixel[1] as usize])
-                    | (u64::from(codes0[pixel[0] as usize]) << len1)
-                    | (u64::from(codes2[pixel[2] as usize]) << (len1 + len0));
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-                w.write_bits(code, len1 + len0 + len2)?;
-                write_run(w, pixel, &mut it, &codes1, &lengths1)?;
-            }
-        }
-        ColorType::Rgba8 => {
-            while let Some(pixel) = it.next() {
-                let len1 = lengths1[pixel[1] as usize];
-                let len0 = lengths0[pixel[0] as usize];
-                let len2 = lengths2[pixel[2] as usize];
-                let len3 = lengths3[pixel[3] as usize];
+    /// Deterministic pseudo-random ARGB values, including the edge bytes 0x00,
+    /// 0x7f, 0x80 and 0xff in every channel.
+    fn sample_pixels() -> impl Iterator<Item = u32> {
+        let edges = [0x00, 0x01, 0x7f, 0x80, 0x81, 0xfe, 0xff];
+        let edge_pixels = edges.into_iter().flat_map(move |a| {
+            edges
+                .into_iter()
+                .map(move |b| u32::from_le_bytes([a, b, a ^ b, b.wrapping_sub(a)]))
+        });
+        let mut state = 0x1234_5678u32;
+        let random_pixels = std::iter::repeat_with(move || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state
+        })
+        .take(2000);
+        edge_pixels.chain(random_pixels)
+    }
 
-                let code = u64::from(codes1[pixel[1] as usize])
-                    | (u64::from(codes0[pixel[0] as usize]) << len1)
-                    | (u64::from(codes2[pixel[2] as usize]) << (len1 + len0))
-                    | (u64::from(codes3[pixel[3] as usize]) << (len1 + len0 + len2));
-
-                w.write_bits(code, len1 + len0 + len2 + len3)?;
-                write_run(w, pixel, &mut it, &codes1, &lengths1)?;
+    #[test]
+    fn sub_pixels_matches_bytewise() {
+        let pixels: Vec<u32> = sample_pixels().collect();
+        for &a in &pixels {
+            for &b in &pixels[..100] {
+                let expected = u32::from_le_bytes(std::array::from_fn(|i| {
+                    a.to_le_bytes()[i].wrapping_sub(b.to_le_bytes()[i])
+                }));
+                assert_eq!(sub_pixels(a, b), expected, "{a:08x} - {b:08x}");
             }
         }
     }
 
-    w.flush()?;
-    Ok(())
+    #[test]
+    fn subtract_green_matches_bytewise() {
+        for argb in sample_pixels() {
+            let [a, r, g, b] = argb.to_be_bytes();
+            let expected = u32::from_be_bytes([a, r.wrapping_sub(g), g, b.wrapping_sub(g)]);
+            assert_eq!(subtract_green(argb), expected, "{argb:08x}");
+        }
+    }
+
+    /// Inverse of `prefix_encode`, as specified for the decoder.
+    fn prefix_decode(symbol: u16, extra_value: u32) -> u32 {
+        if symbol < 4 {
+            return u32::from(symbol) + 1;
+        }
+        let extra_bits = (u32::from(symbol) - 2) >> 1;
+        let offset = (2 + (u32::from(symbol) & 1)) << extra_bits;
+        offset + extra_value + 1
+    }
+
+    #[test]
+    fn prefix_encode_roundtrip() {
+        // Covers every copy length and every value the 40 distance symbols can
+        // represent (the largest is 1 << 20).
+        let max_distance_code = 1 << 20;
+        for value in 1..=max_distance_code {
+            let (symbol, extra_bits, extra_value) = prefix_encode(value);
+            assert!((symbol as usize) < NUM_DISTANCE_SYMBOLS);
+            assert!(extra_value < 1 << extra_bits);
+            assert_eq!(
+                extra_bits as u32,
+                if symbol < 4 {
+                    0
+                } else {
+                    (u32::from(symbol) - 2) >> 1
+                }
+            );
+            assert_eq!(prefix_decode(symbol, extra_value), value);
+            if value <= 4096 {
+                assert!((symbol as usize) < NUM_LENGTH_SYMBOLS);
+            }
+        }
+    }
 }
