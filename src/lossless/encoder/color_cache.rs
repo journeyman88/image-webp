@@ -142,8 +142,8 @@ pub(super) fn visit_symbols(
 }
 
 /// Returns the histogram of `refs` for every color cache size, indexed by
-/// cache bits from 0 (no cache) to `MAX_CACHE_BITS`. `base` must be the
-/// histogram of `refs` without cache.
+/// cache bits from 0 (no cache) to `max_bits`, at most `MAX_CACHE_BITS`.
+/// `base` must be the histogram of `refs` without cache.
 ///
 /// All sizes are simulated in a single pass, relying on hits being monotonic in
 /// the cache size: a color found in the cache of `b` bits is also found in
@@ -157,11 +157,16 @@ pub(super) fn histograms_for_cache_sizes(
     refs: &BackwardRefs,
     argb: &[u32],
     base: &Histogram,
+    max_bits: u8,
 ) -> Vec<Histogram> {
     debug_assert!(*base == Histogram::from_refs(refs, argb, 0));
-    let mut caches: Vec<ColorCache> = (1..=MAX_CACHE_BITS).map(ColorCache::new).collect();
+    assert!(max_bits <= MAX_CACHE_BITS);
+    if max_bits == 0 {
+        return vec![base.clone()];
+    }
+    let mut caches: Vec<ColorCache> = (1..=max_bits).map(ColorCache::new).collect();
     // hits[i]: literals whose smallest cache holding them is caches[i].
-    let mut hits: Vec<CacheHits> = (1..=MAX_CACHE_BITS).map(|_| CacheHits::new()).collect();
+    let mut hits: Vec<CacheHits> = (1..=max_bits).map(|_| CacheHits::new()).collect();
 
     for segment in refs.segments(argb) {
         for &pixel in segment.literals {
@@ -175,10 +180,10 @@ pub(super) fn histograms_for_cache_sizes(
         }
     }
 
-    let mut histograms = Vec::with_capacity(usize::from(MAX_CACHE_BITS) + 1);
+    let mut histograms = Vec::with_capacity(usize::from(max_bits) + 1);
     histograms.push(base.clone());
     let mut cumulative_hits = CacheHits::new();
-    for (bits, size_hits) in (1..=MAX_CACHE_BITS).zip(&hits) {
+    for (bits, size_hits) in (1..=max_bits).zip(&hits) {
         cumulative_hits.accumulate(size_hits);
         histograms.push(cumulative_hits.apply(base, bits));
     }
@@ -270,7 +275,7 @@ impl CacheHits {
 
 #[cfg(test)]
 mod tests {
-    use super::super::lz77::parse_lz77;
+    use super::super::lz77::{parse_lz77, tests::THOROUGH};
     use super::*;
 
     fn pseudo_random_image(len: usize, colors: u32) -> Vec<u32> {
@@ -288,7 +293,7 @@ mod tests {
     #[test]
     fn cache_indices_resolve_to_the_pixel() {
         let argb = pseudo_random_image(5000, 300);
-        let refs = parse_lz77(&argb, 50).refs;
+        let refs = parse_lz77(&argb, 50, THOROUGH).refs;
         for bits in 1..=11 {
             // Replay the decoder: every cache index must name the pixel it replaces.
             let mut decoder_cache = vec![0u32; 1 << bits];
@@ -327,16 +332,21 @@ mod tests {
                     // Black pixels start out in every cache slot.
                     argb.iter_mut().step_by(3).for_each(|p| *p = 0);
                 }
-                let parsed = parse_lz77(&argb, width);
+                let parsed = parse_lz77(&argb, width, THOROUGH);
                 let (refs, base) = (parsed.refs, parsed.histogram);
                 assert_eq!(base, Histogram::from_refs(&refs, &argb, 0));
-                let histograms = histograms_for_cache_sizes(&refs, &argb, &base);
+                let histograms = histograms_for_cache_sizes(&refs, &argb, &base, MAX_CACHE_BITS);
                 for (bits, histogram) in histograms.iter().enumerate() {
                     assert_eq!(
                         *histogram,
                         Histogram::from_refs(&refs, &argb, bits as u8),
                         "cache bits {bits}"
                     );
+                }
+                // Fewer sizes give the same histograms.
+                for max_bits in [0, 1, 4] {
+                    let fewer = histograms_for_cache_sizes(&refs, &argb, &base, max_bits);
+                    assert_eq!(fewer[..], histograms[..=usize::from(max_bits)]);
                 }
             }
         }

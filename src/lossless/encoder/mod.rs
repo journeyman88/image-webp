@@ -2,11 +2,13 @@ use std::io::{self, Write};
 
 use crate::{ColorType, EncodingError};
 use backward_refs::{tokenize_runs, BackwardRef, BackwardRefs, Parsed};
-use color_cache::{for_each_symbol, histograms_for_cache_sizes, visit_symbols, Symbol};
+use color_cache::{
+    for_each_symbol, histograms_for_cache_sizes, visit_symbols, Symbol, MAX_CACHE_BITS,
+};
 use color_indexing::Palette;
 use cross_color::{apply_cross_color_transform, Multipliers};
 use huffman::{huffman_cost, write_huffman_tree};
-use lz77::parse_lz77;
+use lz77::{parse_lz77, Lz77Params};
 use predictor::apply_predictor_transform;
 
 mod backward_refs;
@@ -307,6 +309,73 @@ pub struct EncoderParams {
     pub use_lossy: bool,
     /// A quality value for the lossy encoding that must be between 0 and 100. Defaults to 95.
     pub lossy_quality: u8,
+    /// How hard the lossless encoding works to make the output smaller, from
+    /// 0 (fastest) to 9 (smallest output). Defaults to 5.
+    ///
+    /// Higher values never change how the image decodes, only the encoding
+    /// time and the output size.
+    pub lossless_effort: u8,
+}
+
+/// Highest value of [`EncoderParams::lossless_effort`].
+const MAX_LOSSLESS_EFFORT: u8 = 9;
+
+/// The encoder settings of one value of [`EncoderParams::lossless_effort`].
+///
+/// | effort | parsing                    | color cache |
+/// |--------|----------------------------|-------------|
+/// | 0      | runs only                  | no          |
+/// | 1      | LZ77, left and above only  | no          |
+/// | 2      | LZ77, left and above only  | yes         |
+/// | 3      | LZ77, chain 1, lazy        | yes         |
+/// | 4      | LZ77, chain 4, lazy        | yes         |
+/// | 5      | LZ77, chain 12, lazy       | yes         |
+/// | 6      | LZ77, chain 24, lazy       | yes         |
+/// | 7      | LZ77, chain 32, lazy       | yes         |
+/// | 8      | LZ77, chain 48, lazy       | yes         |
+/// | 9      | LZ77, chain 64, lazy       | yes         |
+///
+/// Each step was chosen on the test images for the best size reduction per
+/// unit of encoding time. The color cache costs little time for its gain, so
+/// it is only left out of the fastest settings; caches smaller than the
+/// largest barely save time. Chains longer than 64 found no smaller output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Effort {
+    /// LZ77 parsing, tried besides the run-length parsing; `None` for runs only.
+    lz77: Option<Lz77Params>,
+    /// Largest color cache tried, in bits; 0 for no color cache.
+    max_cache_bits: u8,
+}
+
+impl Effort {
+    fn new(lossless_effort: u8) -> Self {
+        assert!(
+            lossless_effort <= MAX_LOSSLESS_EFFORT,
+            "lossless effort must be between 0 and {MAX_LOSSLESS_EFFORT}"
+        );
+        let lz77 = |max_chain_length, lazy_matching| {
+            Some(Lz77Params {
+                max_chain_length,
+                lazy_matching,
+            })
+        };
+        let (lz77, max_cache_bits) = match lossless_effort {
+            0 => (None, 0),
+            1 => (lz77(0, false), 0),
+            2 => (lz77(0, false), MAX_CACHE_BITS),
+            3 => (lz77(1, true), MAX_CACHE_BITS),
+            4 => (lz77(4, true), MAX_CACHE_BITS),
+            5 => (lz77(12, true), MAX_CACHE_BITS),
+            6 => (lz77(24, true), MAX_CACHE_BITS),
+            7 => (lz77(32, true), MAX_CACHE_BITS),
+            8 => (lz77(48, true), MAX_CACHE_BITS),
+            _ => (lz77(64, true), MAX_CACHE_BITS),
+        };
+        Self {
+            lz77,
+            max_cache_bits,
+        }
+    }
 }
 
 impl Default for EncoderParams {
@@ -315,6 +384,7 @@ impl Default for EncoderParams {
             use_predictor_transform: true,
             use_lossy: false,
             lossy_quality: 95,
+            lossless_effort: 5,
         }
     }
 }
@@ -323,7 +393,8 @@ impl Default for EncoderParams {
 ///
 /// # Panics
 ///
-/// Panics if the image data is not of the indicated dimensions.
+/// Panics if the image data is not of the indicated dimensions, or if
+/// `params.lossless_effort` is above 9.
 pub(crate) fn encode_frame_lossless<W: Write>(
     writer: W,
     data: &[u8],
@@ -350,6 +421,7 @@ pub(crate) fn encode_frame_lossless<W: Write>(
         (u64::from(width) * u64::from(height)).saturating_mul(bytes_per_pixel),
         data.len() as u64
     );
+    let effort = Effort::new(params.lossless_effort);
 
     if width == 0 || width > 16384 || height == 0 || height > 16384 {
         return Err(EncodingError::InvalidDimensions);
@@ -388,7 +460,7 @@ pub(crate) fn encode_frame_lossless<W: Write>(
         predictor: params.use_predictor_transform,
     };
     match Palette::new(&argb).filter(Palette::is_worth_trying) {
-        None => write_image(w, argb, width, spatial)?,
+        None => write_image(w, argb, width, spatial, &effort)?,
         Some(palette) => {
             // Color indexing usually wins, but not always: for example on
             // smooth gradients with many shades the predictor can do better.
@@ -399,7 +471,7 @@ pub(crate) fn encode_frame_lossless<W: Write>(
                     buffer: 0,
                     nbits: 0,
                 };
-                write_image(&mut body, argb, width, transforms)?;
+                write_image(&mut body, argb, width, transforms, &effort)?;
                 body.flush()?;
                 Ok(body.writer)
             };
@@ -432,12 +504,14 @@ enum Transforms<'a> {
 }
 
 /// Writes the transforms and the entropy-coded pixels of the ARGB image `argb`,
-/// `width` pixels wide, after the image header.
+/// `width` pixels wide, after the image header. The color table and the
+/// transform images are coded with the same `effort` as the pixels.
 fn write_image<W: Write>(
     w: &mut BitWriter<W>,
     mut argb: Vec<u32>,
     mut width: usize,
     transforms: Transforms<'_>,
+    effort: &Effort,
 ) -> io::Result<()> {
     match transforms {
         Transforms::ColorIndexing(palette) => {
@@ -445,7 +519,7 @@ fn write_image<W: Write>(
             w.write_bits(0b111, 3)?;
             w.write_bits(palette.len() as u64 - 1, 8)?;
             // The color table is an image of its own, one row high.
-            write_entropy_coded_image(w, &palette.delta_coded(), palette.len(), false)?;
+            write_entropy_coded_image(w, &palette.delta_coded(), palette.len(), false, effort)?;
 
             argb = palette.index(&argb, width);
             width = palette.packed_width(width);
@@ -466,7 +540,7 @@ fn write_image<W: Write>(
                 w.write_bits(0b001, 3)?;
                 w.write_bits(u64::from(PREDICTOR_BITS - 2), 3)?;
                 let modes_width = width.div_ceil(1 << PREDICTOR_BITS);
-                write_entropy_coded_image(w, &modes, modes_width, false)?;
+                write_entropy_coded_image(w, &modes, modes_width, false, effort)?;
             }
 
             // color transform, applied to the residuals of the predictor
@@ -479,7 +553,7 @@ fn write_image<W: Write>(
                 let multipliers: Vec<u32> =
                     multipliers.into_iter().map(Multipliers::to_argb).collect();
                 let multipliers_width = width.div_ceil(1 << CROSS_COLOR_BITS);
-                write_entropy_coded_image(w, &multipliers, multipliers_width, false)?;
+                write_entropy_coded_image(w, &multipliers, multipliers_width, false, effort)?;
             }
         }
     }
@@ -487,17 +561,19 @@ fn write_image<W: Write>(
     // transforms done
     w.write_bits(0x0, 1)?;
 
-    write_entropy_coded_image(w, &argb, width, true)
+    write_entropy_coded_image(w, &argb, width, true, effort)
 }
 
 /// Writes an entropy-coded image: its color cache size, the (absent) meta
 /// prefix codes if it is the main image, its prefix codes and its pixels.
-/// `width` is the width of `argb`, which plane distance codes depend on.
+/// `width` is the width of `argb`, which plane distance codes depend on;
+/// `effort` sets how it is parsed and how large its color cache can be.
 fn write_entropy_coded_image<W: Write>(
     w: &mut BitWriter<W>,
     argb: &[u32],
     width: usize,
     is_main_image: bool,
+    effort: &Effort,
 ) -> io::Result<()> {
     // Parse into literals and backward references with each strategy and keep
     // the one that encodes smallest. Like libwebp, compare them without color
@@ -505,11 +581,12 @@ fn write_entropy_coded_image<W: Write>(
     let Parsed {
         refs,
         histogram: histogram_without_cache,
-    } = [tokenize_runs(argb), parse_lz77(argb, width)]
-        .into_iter()
+    } = std::iter::once(tokenize_runs(argb))
+        .chain(effort.lz77.map(|params| parse_lz77(argb, width, params)))
         .min_by_key(|parsed| parsed.histogram.cost())
         .unwrap();
-    let mut histograms = histograms_for_cache_sizes(&refs, argb, &histogram_without_cache);
+    let mut histograms =
+        histograms_for_cache_sizes(&refs, argb, &histogram_without_cache, effort.max_cache_bits);
     let cache_bits = histograms
         .iter()
         .enumerate()
@@ -569,6 +646,86 @@ mod tests {
         })
         .take(2000);
         edge_pixels.chain(random_pixels)
+    }
+
+    fn encode_with_effort(lossless_effort: u8) -> Vec<u8> {
+        let params = EncoderParams {
+            lossless_effort,
+            ..EncoderParams::default()
+        };
+        let data: Vec<u8> = (0..=255).collect();
+        let mut out = Vec::new();
+        encode_frame_lossless(&mut out, &data, 16, 16, ColorType::L8, params, false).unwrap();
+        out
+    }
+
+    #[test]
+    fn every_lossless_effort_is_accepted() {
+        for effort in 0..=MAX_LOSSLESS_EFFORT {
+            assert!(!encode_with_effort(effort).is_empty());
+        }
+    }
+
+    #[test]
+    fn effort_settings_grow_with_effort() {
+        let chain = |effort: Effort| effort.lz77.map_or(-1, |p| p.max_chain_length as i64);
+        let settings: Vec<Effort> = (0..=MAX_LOSSLESS_EFFORT).map(Effort::new).collect();
+        for pair in settings.windows(2) {
+            assert!(chain(pair[0]) <= chain(pair[1]), "{pair:?}");
+            assert!(pair[0].max_cache_bits <= pair[1].max_cache_bits, "{pair:?}");
+            assert_ne!(pair[0], pair[1]);
+        }
+        // The default keeps the settings the encoder had before the parameter.
+        assert_eq!(
+            Effort::new(EncoderParams::default().lossless_effort),
+            Effort {
+                lz77: Some(Lz77Params {
+                    max_chain_length: 12,
+                    lazy_matching: true
+                }),
+                max_cache_bits: MAX_CACHE_BITS,
+            }
+        );
+    }
+
+    #[test]
+    fn every_lossless_effort_roundtrips() {
+        // Repeated rows with noise, so that runs, LZ77 and the cache all matter.
+        let (width, height) = (61, 37);
+        let mut state = 0x2545_f491u32;
+        let row: Vec<u8> = (0..width * 4)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                (state % 7) as u8 * 40
+            })
+            .collect();
+        let rgba: Vec<u8> = (0..height)
+            .flat_map(|y| row.iter().map(move |&v| if y % 5 == 0 { v / 2 } else { v }))
+            .collect();
+        for effort in 0..=MAX_LOSSLESS_EFFORT {
+            let mut webp = Vec::new();
+            let mut encoder = crate::WebPEncoder::new(&mut webp);
+            encoder.set_params(EncoderParams {
+                lossless_effort: effort,
+                ..EncoderParams::default()
+            });
+            encoder
+                .encode(&rgba, width, height, ColorType::Rgba8)
+                .unwrap();
+
+            let mut decoder = crate::WebPDecoder::new(std::io::Cursor::new(webp)).unwrap();
+            let mut decoded = vec![0; decoder.output_buffer_size().unwrap()];
+            decoder.read_image(&mut decoded).unwrap();
+            assert_eq!(decoded, rgba, "effort {effort}");
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "lossless effort")]
+    fn lossless_effort_above_the_maximum_panics() {
+        encode_with_effort(MAX_LOSSLESS_EFFORT + 1);
     }
 
     #[test]
