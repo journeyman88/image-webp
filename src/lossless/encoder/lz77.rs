@@ -7,9 +7,18 @@ const HASH_BITS: u32 = 18;
 
 /// Maximum number of earlier positions examined when looking for a match.
 ///
-/// Measured on the test images: going from 8 to 48 saves under 0.2% of the
-/// output size but nearly doubles the encoding time.
-const MAX_CHAIN_LENGTH: usize = 8;
+/// Measured on the test images: each step of 4 changes the output size by
+/// less than 0.1% and the encoding time by about 5%.
+const MAX_CHAIN_LENGTH: usize = 12;
+
+/// Hash chain candidates examined by lazy matching, after the pixels to the
+/// left and above.
+///
+/// Measured on the test images: lazy matching spent half of all chain steps
+/// with the full chain, while a single candidate keeps almost all its gain
+/// (about 0.1% of the output size, and up to 30% on small images with
+/// repeating patterns).
+const LAZY_CHAIN_LENGTH: usize = 1;
 
 /// Shortest match emitted as a backward reference; shorter ones are written
 /// as literals.
@@ -125,32 +134,62 @@ impl<'a> MatchFinder<'a> {
         }
         best
     }
+
+    /// Whether a match longer than `len` starts at `pos`. Only the pixels to the
+    /// left and above and the first `LAZY_CHAIN_LENGTH` chain candidates are
+    /// examined.
+    fn has_longer_match(&self, pos: usize, len: usize) -> bool {
+        let max_len = MAX_COPY_LENGTH.min(self.argb.len() - pos);
+        if len >= max_len {
+            return false;
+        }
+        let is_longer = |distance: usize| {
+            let source = pos - distance;
+            // Check the pixel that would extend the match first: it usually differs.
+            self.argb[source + len] == self.argb[pos + len]
+                && match_length(self.argb, source, pos, len + 1) > len
+        };
+
+        for distance in [1, self.width] {
+            if distance <= pos && is_longer(distance) {
+                return true;
+            }
+        }
+        let mut candidate = self.previous[pos];
+        let mut remaining = LAZY_CHAIN_LENGTH;
+        while candidate != NO_POSITION && remaining > 0 {
+            let distance = pos - candidate as usize;
+            if distance > MAX_DISTANCE {
+                break;
+            }
+            if is_longer(distance) {
+                return true;
+            }
+            candidate = self.previous[candidate as usize];
+            remaining -= 1;
+        }
+        false
+    }
 }
 
-/// Parses the image with LZ77, using a hash chain to find matches and one step
-/// of lazy matching: a match is deferred when the next pixel starts a longer one.
+/// Parses the image with LZ77, taking at each position the best match the hash
+/// chain finds, with one step of lazy matching: a match is skipped when a longer
+/// one starts at the next pixel.
 pub(super) fn parse_lz77(argb: &[u32], width: usize) -> BackwardRefs {
     let finder = MatchFinder::new(argb, width);
     let mut refs = BackwardRefs::default();
-    let mut pending = None;
     let mut pos = 0;
     while pos < argb.len() {
-        let current = pending.take().unwrap_or_else(|| finder.find(pos));
-        if current.len < MIN_MATCH_LENGTH {
+        let found = finder.find(pos);
+        if found.len < MIN_MATCH_LENGTH {
             pos += 1;
-            continue;
+        } else if pos + 1 < argb.len() && finder.has_longer_match(pos + 1, found.len) {
+            // Write a literal so that the longer match can start next.
+            pos += 1;
+        } else {
+            refs.push(pos, found.len, found.code);
+            pos += found.len;
         }
-        if pos + 1 < argb.len() {
-            let next = finder.find(pos + 1);
-            if next.len > current.len {
-                // Emit a literal and reconsider from the next pixel.
-                pending = Some(next);
-                pos += 1;
-                continue;
-            }
-        }
-        refs.push(pos, current.len, current.code);
-        pos += current.len;
     }
     refs
 }
@@ -207,6 +246,19 @@ mod tests {
         check(&[1], 1);
         check(&[1, 1], 2);
         check(&[1, 1, 1, 1], 4);
+    }
+
+    #[test]
+    fn lazy_matching_prefers_a_longer_next_match() {
+        // At index 9, [1, 2] matches index 0 (length 2), but from index 10
+        // [2, 3, 4, 5, 6] matches index 3 (length 5): pixel 9 must stay a
+        // literal so that the longer copy is taken.
+        let argb = [1, 2, 100, 2, 3, 4, 5, 6, 101, 1, 2, 3, 4, 5, 6];
+        let refs = check(&argb, 100);
+        let segments: Vec<_> = refs.segments(&argb).collect();
+        assert_eq!(segments.len(), 1);
+        assert_eq!(segments[0].literals, &argb[..10]);
+        assert_eq!(segments[0].backward_ref.unwrap().len, 5);
     }
 
     #[test]
