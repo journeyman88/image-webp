@@ -9,7 +9,7 @@ use color_indexing::{Palette, MAX_PALETTE_SIZE};
 use cross_color::{apply_cross_color_transform, Multipliers};
 use huffman::{huffman_cost, write_huffman_tree};
 use lz77::{parse_lz77, Lz77Params};
-use predictor::apply_predictor_transform;
+use predictor::{apply_predictor_transform, ALL_MODES, COMMON_MODES, SELECT_MODE};
 
 mod backward_refs;
 mod color_cache;
@@ -337,18 +337,18 @@ struct ColorIndexing {
 
 /// The encoder settings of one value of [`EncoderParams::lossless_effort`].
 ///
-/// | effort | parsing                    | color cache | color indexing                              |
-/// |--------|----------------------------|-------------|---------------------------------------------|
-/// | 0      | runs only                  | no          | used up to 16 colors, never tried           |
-/// | 1      | LZ77, left and above only  | no          | tried up to 16 colors                       |
-/// | 2      | LZ77, left and above only  | yes         | tried up to 16 colors                       |
-/// | 3      | LZ77, chain 1, lazy        | yes         | tried up to 16 colors                       |
-/// | 4      | LZ77, chain 4, lazy        | yes         | tried up to 256 colors, except gray levels  |
-/// | 5      | LZ77, chain 12, lazy       | yes         | tried up to 256 colors, except gray levels  |
-/// | 6      | LZ77, chain 24, lazy       | yes         | tried up to 256 colors, except gray levels  |
-/// | 7      | LZ77, chain 32, lazy       | yes         | tried up to 256 colors, except gray levels  |
-/// | 8      | LZ77, chain 48, lazy       | yes         | tried up to 256 colors                      |
-/// | 9      | LZ77, chain 64, lazy       | yes         | tried up to 256 colors                      |
+/// | effort | parsing                   | color cache | color indexing          | predictor modes | color transform |
+/// |--------|---------------------------|-------------|-------------------------|-----------------|-----------------|
+/// | 0      | runs only                 | no          | used up to 16 colors    | select          | no              |
+/// | 1      | LZ77, left and above only | no          | tried up to 16 colors   | select          | yes             |
+/// | 2      | LZ77, left and above only | yes         | tried up to 16 colors   | select          | yes             |
+/// | 3      | LZ77, chain 1, lazy       | yes         | tried up to 16 colors   | 4 common        | yes             |
+/// | 4      | LZ77, chain 4, lazy       | yes         | tried, but gray levels  | 4 common        | yes             |
+/// | 5      | LZ77, chain 12, lazy      | yes         | tried, but gray levels  | all 14          | yes             |
+/// | 6      | LZ77, chain 24, lazy      | yes         | tried, but gray levels  | all 14          | yes             |
+/// | 7      | LZ77, chain 32, lazy      | yes         | tried, but gray levels  | all 14          | yes             |
+/// | 8      | LZ77, chain 48, lazy      | yes         | always tried            | all 14          | yes             |
+/// | 9      | LZ77, chain 64, lazy      | yes         | always tried            | all 14          | yes             |
 ///
 /// Each parsing step was chosen on the test images for the best size
 /// reduction per unit of encoding time. The color cache costs little time for
@@ -356,10 +356,16 @@ struct ColorIndexing {
 /// than the largest barely save time. Chains longer than 64 found no smaller
 /// output.
 ///
-/// Trying color indexing encodes the image twice. Used without trying, it
-/// pays off on most images with up to 16 colors, whose indices are packed
-/// several to a pixel, but not on larger palettes. "Gray levels" are palettes
-/// of more than 16 gray levels.
+/// Color indexing applies to images with at most 256 colors. Trying it
+/// encodes the image twice. Used without trying, it pays off on most images
+/// with up to 16 colors, whose indices are packed several to a pixel, but not
+/// on larger palettes. "Gray levels" are palettes of more than 16 gray levels.
+///
+/// The predictor modes apply when [`EncoderParams::use_predictor_transform`]
+/// is set; the 4 common ones are left, top, select and gradient. A single mode
+/// is used without evaluating it, which saves most of the time of the
+/// predictor transform; fewer modes to evaluate save part of it. The color
+/// transform takes about a third of the encoding time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Effort {
     /// LZ77 parsing, tried besides the run-length parsing; `None` for runs only.
@@ -368,9 +374,16 @@ struct Effort {
     max_cache_bits: u8,
     /// When images with at most 256 colors use color indexing.
     color_indexing: ColorIndexing,
+    /// The predictor modes each block chooses from, in increasing order.
+    predictor_modes: &'static [u8],
+    /// Whether to search for a color transform.
+    color_transform: bool,
 }
 
 impl Effort {
+    /// # Panics
+    ///
+    /// Panics if `lossless_effort` is above [`MAX_LOSSLESS_EFFORT`].
     fn new(lossless_effort: u8) -> Self {
         assert!(
             lossless_effort <= MAX_LOSSLESS_EFFORT,
@@ -405,10 +418,18 @@ impl Effort {
             try_up_to,
             skip_gray_levels,
         };
+        let (predictor_modes, color_transform) = match lossless_effort {
+            0 => (SELECT_MODE, false),
+            1 | 2 => (SELECT_MODE, true),
+            3 | 4 => (COMMON_MODES, true),
+            _ => (ALL_MODES, true),
+        };
         Self {
             lz77,
             max_cache_bits,
             color_indexing,
+            predictor_modes,
+            color_transform,
         }
     }
 }
@@ -586,7 +607,12 @@ fn write_image<W: Write>(
 
             // predictor transform
             if predictor {
-                let modes = apply_predictor_transform(&mut argb, width, PREDICTOR_BITS);
+                let modes = apply_predictor_transform(
+                    &mut argb,
+                    width,
+                    PREDICTOR_BITS,
+                    effort.predictor_modes,
+                );
                 w.write_bits(0b001, 3)?;
                 w.write_bits(u64::from(PREDICTOR_BITS - 2), 3)?;
                 let modes_width = width.div_ceil(1 << PREDICTOR_BITS);
@@ -594,7 +620,11 @@ fn write_image<W: Write>(
             }
 
             // color transform, applied to the residuals of the predictor
-            let multipliers = apply_cross_color_transform(&mut argb, width, CROSS_COLOR_BITS);
+            let multipliers = if effort.color_transform {
+                apply_cross_color_transform(&mut argb, width, CROSS_COLOR_BITS)
+            } else {
+                Vec::new()
+            };
             // Blocks without multipliers are left unchanged: if none has any,
             // the transform is omitted.
             if multipliers.iter().any(|&m| m != Multipliers::default()) {
@@ -727,6 +757,17 @@ mod tests {
             let [a, b] = [pair[0].color_indexing, pair[1].color_indexing];
             assert!(a.try_up_to <= b.try_up_to, "{pair:?}");
             assert!(a.skip_gray_levels >= b.skip_gray_levels, "{pair:?}");
+            // The predictor either gains the color transform, or tries more
+            // modes with the color transform kept.
+            let more_modes = pair[0]
+                .predictor_modes
+                .iter()
+                .all(|mode| pair[1].predictor_modes.contains(mode));
+            assert!(
+                (!pair[0].color_transform && pair[1].color_transform)
+                    || (more_modes && pair[0].color_transform <= pair[1].color_transform),
+                "{pair:?}"
+            );
         }
         assert_eq!(settings[0].color_indexing.direct_up_to, 16);
         assert!(settings[1..]
@@ -746,6 +787,8 @@ mod tests {
                     try_up_to: MAX_PALETTE_SIZE,
                     skip_gray_levels: true,
                 },
+                predictor_modes: ALL_MODES,
+                color_transform: true,
             }
         );
     }
@@ -790,22 +833,49 @@ mod tests {
                 .collect(),
         ));
 
-        for (width, height, rgba) in &images {
-            for effort in 0..=MAX_LOSSLESS_EFFORT {
-                let mut webp = Vec::new();
-                let mut encoder = crate::WebPEncoder::new(&mut webp);
-                encoder.set_params(EncoderParams {
-                    lossless_effort: effort,
-                    ..EncoderParams::default()
-                });
-                encoder
-                    .encode(rgba, *width, *height, ColorType::Rgba8)
-                    .unwrap();
+        // A gradient with noise and correlated channels, so that the predictor
+        // and the color transform both have work to do.
+        let (width, height) = (40, 24);
+        let mut state = 0x9e37_79b9u32;
+        images.push((
+            width,
+            height,
+            (0..width * height)
+                .flat_map(|pos| {
+                    state ^= state << 13;
+                    state ^= state >> 17;
+                    state ^= state << 5;
+                    let (x, y) = (pos % width, pos / width);
+                    let green = (x * 5 + y * 3 + (state & 7)) as u8;
+                    let red = green.wrapping_add((state >> 8) as u8 & 3);
+                    let blue = green.wrapping_mul(2).wrapping_add((state >> 16) as u8 & 3);
+                    [red, green, blue, 255 - (state >> 24) as u8 % 4]
+                })
+                .collect(),
+        ));
 
-                let mut decoder = crate::WebPDecoder::new(std::io::Cursor::new(webp)).unwrap();
-                let mut decoded = vec![0; decoder.output_buffer_size().unwrap()];
-                decoder.read_image(&mut decoded).unwrap();
-                assert_eq!(&decoded, rgba, "effort {effort}");
+        for (width, height, rgba) in &images {
+            for lossless_effort in 0..=MAX_LOSSLESS_EFFORT {
+                for use_predictor_transform in [false, true] {
+                    let mut webp = Vec::new();
+                    let mut encoder = crate::WebPEncoder::new(&mut webp);
+                    encoder.set_params(EncoderParams {
+                        lossless_effort,
+                        use_predictor_transform,
+                        ..EncoderParams::default()
+                    });
+                    encoder
+                        .encode(rgba, *width, *height, ColorType::Rgba8)
+                        .unwrap();
+
+                    let mut decoder = crate::WebPDecoder::new(std::io::Cursor::new(webp)).unwrap();
+                    let mut decoded = vec![0; decoder.output_buffer_size().unwrap()];
+                    decoder.read_image(&mut decoded).unwrap();
+                    assert_eq!(
+                        &decoded, rgba,
+                        "effort {lossless_effort}, predictor {use_predictor_transform}"
+                    );
+                }
             }
         }
     }

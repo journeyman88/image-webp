@@ -8,6 +8,15 @@ use super::sub_pixels;
 /// Number of predictor modes defined by the format.
 const NUM_MODES: u8 = 14;
 
+/// Every predictor mode, in mode order.
+pub(super) const ALL_MODES: &[u8] = &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
+/// Left, top, select and gradient (clamped `left + top - top_left`): on the
+/// test images, these four keep most of the gain of trying every mode.
+pub(super) const COMMON_MODES: &[u8] = &[1, 2, 11, 12];
+/// Select alone: of the single modes measured on the test images (left,
+/// select and gradient), the one that gives the smallest output.
+pub(super) const SELECT_MODE: &[u8] = &[11];
+
 /// Prediction of the top-left pixel, and of mode 0: opaque black.
 const BLACK: u32 = 0xff00_0000;
 
@@ -136,13 +145,23 @@ fn blocks(size: usize, bits: u8) -> usize {
     size.div_ceil(1 << bits)
 }
 
-/// Chooses a predictor mode for each block of `1 << bits` by `1 << bits`
-/// pixels of `argb`, an image `width` pixels wide, and replaces the pixels
-/// by their residuals.
+/// Chooses a predictor mode among `candidates`, which must be in increasing
+/// order, for each block of `1 << bits` by `1 << bits` pixels of `argb`, an
+/// image `width` pixels wide, and replaces the pixels by their residuals.
+///
+/// A single candidate is used for every block without evaluating it.
 ///
 /// Returns the image of the modes, one pixel per block with the mode in the
 /// green channel, as the transform stores it.
-pub(super) fn apply_predictor_transform(argb: &mut Vec<u32>, width: usize, bits: u8) -> Vec<u32> {
+pub(super) fn apply_predictor_transform(
+    argb: &mut Vec<u32>,
+    width: usize,
+    bits: u8,
+    candidates: &[u8],
+) -> Vec<u32> {
+    debug_assert!(!candidates.is_empty());
+    debug_assert!(candidates.windows(2).all(|pair| pair[0] < pair[1]));
+    debug_assert!(candidates.iter().all(|&mode| mode < NUM_MODES));
     let height = argb.len() / width;
     let (blocks_x, blocks_y) = (blocks(width, bits), blocks(height, bits));
     let block_size = 1 << bits;
@@ -155,6 +174,10 @@ pub(super) fn apply_predictor_transform(argb: &mut Vec<u32>, width: usize, bits:
     for block_y in 0..blocks_y {
         let rows = block_y * block_size..((block_y + 1) * block_size).min(height);
         for block_x in 0..blocks_x {
+            if let [mode] = *candidates {
+                modes.push(mode);
+                continue;
+            }
             let columns = block_x * block_size..((block_x + 1) * block_size).min(width);
             // Every mode codes the same number of values, so costs relative to
             // the total count compare the same.
@@ -166,9 +189,10 @@ pub(super) fn apply_predictor_transform(argb: &mut Vec<u32>, width: usize, bits:
                     + channels[3].relative_bits(a)
             };
 
-            // All modes are evaluated in one pass, reading the neighbors once.
+            // The costs of the modes that are not candidates stay unused.
             let mut costs: [f32; NUM_MODES as usize] =
                 std::array::from_fn(|mode| mode_costs.bits(mode as u8));
+            let all_modes = candidates.len() == usize::from(NUM_MODES);
             for y in rows.clone() {
                 for x in columns.clone() {
                     let pos = y * width + x;
@@ -180,19 +204,32 @@ pub(super) fn apply_predictor_transform(argb: &mut Vec<u32>, width: usize, bits:
                         costs.iter_mut().for_each(|cost| *cost += bits);
                         continue;
                     }
-                    let predictions = all_predictions(
+                    let [left, top, top_right, top_left] = [
                         pixels[pos - 1],
                         pixels[pos - width],
                         pixels[pos - width + 1],
                         pixels[pos - width - 1],
-                    );
-                    for (cost, prediction) in costs.iter_mut().zip(predictions) {
-                        *cost += residual_bits(sub_pixels(pixel, prediction));
+                    ];
+                    if all_modes {
+                        // All modes are evaluated in one pass, sharing the
+                        // averages they have in common.
+                        let predictions = all_predictions(left, top, top_right, top_left);
+                        for (cost, prediction) in costs.iter_mut().zip(predictions) {
+                            *cost += residual_bits(sub_pixels(pixel, prediction));
+                        }
+                    } else {
+                        for &mode in candidates {
+                            let prediction = predict(mode, left, top, top_right, top_left);
+                            costs[usize::from(mode)] +=
+                                residual_bits(sub_pixels(pixel, prediction));
+                        }
                     }
                 }
             }
             // The first of equally cheap modes wins.
-            let mode = (0..NUM_MODES)
+            let mode = candidates
+                .iter()
+                .copied()
                 .min_by(|&a, &b| costs[usize::from(a)].total_cmp(&costs[usize::from(b)]))
                 .unwrap();
 
@@ -357,11 +394,15 @@ mod tests {
                         smooth ^ (next() & 0x0303_0303)
                     })
                     .collect();
-                let mut residuals = argb.clone();
-                let modes = apply_predictor_transform(&mut residuals, width, bits);
-                assert_eq!(modes.len(), blocks(width, bits) * blocks(height, bits));
-                assert!(modes.iter().all(|&m| m & 0xffff_00ff == 0 && m >> 8 < 14));
-                assert_eq!(unpredict(&residuals, width, bits, &modes), argb);
+                for candidates in [ALL_MODES, COMMON_MODES, SELECT_MODE, &[3, 13]] {
+                    let mut residuals = argb.clone();
+                    let modes = apply_predictor_transform(&mut residuals, width, bits, candidates);
+                    assert_eq!(modes.len(), blocks(width, bits) * blocks(height, bits));
+                    assert!(modes.iter().all(|&m| {
+                        m & 0xffff_00ff == 0 && candidates.contains(&((m >> 8) as u8))
+                    }));
+                    assert_eq!(unpredict(&residuals, width, bits, &modes), argb);
+                }
             }
         }
     }
@@ -374,8 +415,15 @@ mod tests {
         let mut next = pseudo_random(0x2545_f491);
         let columns: Vec<u32> = (0..width).map(|_| next()).collect();
         let argb: Vec<u32> = (0..width * 32).map(|pos| columns[pos % width]).collect();
-        let mut residuals = argb.clone();
-        apply_predictor_transform(&mut residuals, width, 3);
-        assert!(residuals[width..].iter().all(|&r| r == 0));
+        for candidates in [ALL_MODES, COMMON_MODES] {
+            let mut residuals = argb.clone();
+            apply_predictor_transform(&mut residuals, width, 3, candidates);
+            assert!(residuals[width..].iter().all(|&r| r == 0));
+        }
+    }
+
+    #[test]
+    fn all_modes_lists_every_mode() {
+        assert!(ALL_MODES.iter().copied().eq(0..NUM_MODES));
     }
 }
