@@ -287,7 +287,16 @@ pub struct EncoderParams {
     pub use_lossy: bool,
     /// A quality value for the lossy encoding that must be between 0 and 100. Defaults to 95.
     pub lossy_quality: u8,
+    /// How hard the lossless encoding works to make the output smaller, from
+    /// 0 (fastest) to 9 (smallest output). Defaults to 5.
+    ///
+    /// Higher values never change how the image decodes, only the encoding
+    /// time and the output size.
+    pub lossless_effort: u8,
 }
+
+/// Highest value of [`EncoderParams::lossless_effort`].
+const MAX_LOSSLESS_EFFORT: u8 = 9;
 
 impl Default for EncoderParams {
     fn default() -> Self {
@@ -295,6 +304,7 @@ impl Default for EncoderParams {
             use_predictor_transform: true,
             use_lossy: false,
             lossy_quality: 95,
+            lossless_effort: 5,
         }
     }
 }
@@ -303,7 +313,8 @@ impl Default for EncoderParams {
 ///
 /// # Panics
 ///
-/// Panics if the image data is not of the indicated dimensions.
+/// Panics if the image data is not of the indicated dimensions, or if
+/// `params.lossless_effort` is above 9.
 pub(crate) fn encode_frame_lossless<W: Write>(
     writer: W,
     data: &[u8],
@@ -329,6 +340,10 @@ pub(crate) fn encode_frame_lossless<W: Write>(
     assert_eq!(
         (u64::from(width) * u64::from(height)).saturating_mul(bytes_per_pixel),
         data.len() as u64
+    );
+    assert!(
+        params.lossless_effort <= MAX_LOSSLESS_EFFORT,
+        "lossless effort must be between 0 and {MAX_LOSSLESS_EFFORT}"
     );
 
     if width == 0 || width > 16384 || height == 0 || height > 16384 {
@@ -470,6 +485,30 @@ mod tests {
         })
         .take(2000);
         edge_pixels.chain(random_pixels)
+    }
+
+    fn encode_with_effort(lossless_effort: u8) -> Vec<u8> {
+        let params = EncoderParams {
+            lossless_effort,
+            ..EncoderParams::default()
+        };
+        let data: Vec<u8> = (0..=255).collect();
+        let mut out = Vec::new();
+        encode_frame_lossless(&mut out, &data, 16, 16, ColorType::L8, params, false).unwrap();
+        out
+    }
+
+    #[test]
+    fn every_lossless_effort_is_accepted() {
+        for effort in 0..=MAX_LOSSLESS_EFFORT {
+            assert!(!encode_with_effort(effort).is_empty());
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "lossless effort")]
+    fn lossless_effort_above_the_maximum_panics() {
+        encode_with_effort(MAX_LOSSLESS_EFFORT + 1);
     }
 
     #[test]
