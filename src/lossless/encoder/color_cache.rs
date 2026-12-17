@@ -4,7 +4,7 @@
 use std::convert::Infallible;
 
 use super::backward_refs::{BackwardRef, BackwardRefs};
-use super::Histogram;
+use super::{Histogram, NUM_GREEN_SYMBOLS};
 
 /// Largest color cache tried, in bits. The format allows 11, but like libwebp
 /// we stop at 10: larger caches rarely pay for their bigger alphabet.
@@ -41,10 +41,16 @@ impl ColorCache {
         self.insert_hashed(argb, hash(argb));
     }
 
+    /// Index of the slot for a color with `hash` precomputed by [`hash`].
+    #[inline]
+    fn slot(&self, hash: u32) -> usize {
+        (hash >> self.shift) as usize
+    }
+
     /// Same as `lookup_and_insert`, with `hash` precomputed by [`hash`].
     #[inline]
     fn lookup_and_insert_hashed(&mut self, argb: u32, hash: u32) -> Option<usize> {
-        let index = (hash >> self.shift) as usize;
+        let index = self.slot(hash);
         if self.colors[index] == argb {
             Some(index)
         } else {
@@ -55,7 +61,8 @@ impl ColorCache {
 
     #[inline]
     fn insert_hashed(&mut self, argb: u32, hash: u32) {
-        self.colors[(hash >> self.shift) as usize] = argb;
+        let index = self.slot(hash);
+        self.colors[index] = argb;
     }
 }
 
@@ -135,35 +142,130 @@ pub(super) fn visit_symbols(
 }
 
 /// Returns the histogram of `refs` for every color cache size, indexed by
-/// cache bits from 0 (no cache) to `MAX_CACHE_BITS`.
+/// cache bits from 0 (no cache) to `MAX_CACHE_BITS`. `base` must be the
+/// histogram of `refs` without cache.
 ///
-/// All sizes are simulated in a single pass: each starts from the histogram
-/// without cache, and every cache hit moves one pixel from the literal
-/// symbols to a cache index.
-pub(super) fn histograms_for_cache_sizes(refs: &BackwardRefs, argb: &[u32]) -> Vec<Histogram> {
-    let base = Histogram::from_refs(refs, argb, 0);
-    let mut histograms: Vec<Histogram> = (0..=MAX_CACHE_BITS)
-        .map(|bits| base.with_cache_bits(bits))
-        .collect();
+/// All sizes are simulated in a single pass, relying on hits being monotonic in
+/// the cache size: a color found in the cache of `b` bits is also found in
+/// every larger one. (Its slot in the larger cache is its slot in the smaller
+/// one plus more hash bits, so any color that evicted it from the larger cache
+/// would have evicted it from the smaller one too.) Each literal is therefore
+/// looked up from the smallest cache to the first hit, and counted once, under
+/// that size; the histogram of each size is then `base` minus the hits of all
+/// sizes up to it.
+pub(super) fn histograms_for_cache_sizes(
+    refs: &BackwardRefs,
+    argb: &[u32],
+    base: &Histogram,
+) -> Vec<Histogram> {
+    debug_assert!(*base == Histogram::from_refs(refs, argb, 0));
     let mut caches: Vec<ColorCache> = (1..=MAX_CACHE_BITS).map(ColorCache::new).collect();
+    // hits[i]: literals whose smallest cache holding them is caches[i].
+    let mut hits: Vec<CacheHits> = (1..=MAX_CACHE_BITS).map(|_| CacheHits::new()).collect();
 
     for segment in refs.segments(argb) {
         for &pixel in segment.literals {
             let hash = hash(pixel);
-            for (cache, histogram) in caches.iter_mut().zip(&mut histograms[1..]) {
-                if let Some(index) = cache.lookup_and_insert_hashed(pixel, hash) {
-                    histogram.move_literal_to_cache(pixel, index);
-                }
+            if let Some(first_hit) = insert_until_hit(&mut caches, pixel, hash) {
+                hits[first_hit].add(pixel, hash);
             }
         }
         for &pixel in segment.copied {
-            let hash = hash(pixel);
-            for cache in &mut caches {
-                cache.insert_hashed(pixel, hash);
-            }
+            insert_until_hit(&mut caches, pixel, hash(pixel));
         }
     }
+
+    let mut histograms = Vec::with_capacity(usize::from(MAX_CACHE_BITS) + 1);
+    histograms.push(base.clone());
+    let mut cumulative_hits = CacheHits::new();
+    for (bits, size_hits) in (1..=MAX_CACHE_BITS).zip(&hits) {
+        cumulative_hits.accumulate(size_hits);
+        histograms.push(cumulative_hits.apply(base, bits));
+    }
     histograms
+}
+
+/// Inserts `pixel` into `caches`, ordered by size, from the smallest to the
+/// first one that already holds it, and returns the index of that cache. By
+/// monotonicity, all larger caches hold it too.
+#[inline]
+fn insert_until_hit(caches: &mut [ColorCache], pixel: u32, hash: u32) -> Option<usize> {
+    for (i, cache) in caches.iter_mut().enumerate() {
+        let slot = cache.slot(hash);
+        if cache.colors[slot] == pixel {
+            return Some(i);
+        }
+        cache.colors[slot] = pixel;
+    }
+    None
+}
+
+/// Literals found in the color cache, counted by channel value and by slot.
+struct CacheHits {
+    alpha: [u32; 256],
+    red: [u32; 256],
+    green: [u32; 256],
+    blue: [u32; 256],
+    /// Hits by slot of the largest cache; the slot in a cache of `b` bits is
+    /// this slot shifted right by `MAX_CACHE_BITS - b`.
+    slots: Vec<u32>,
+}
+
+impl CacheHits {
+    fn new() -> Self {
+        Self {
+            alpha: [0; 256],
+            red: [0; 256],
+            green: [0; 256],
+            blue: [0; 256],
+            slots: vec![0; 1 << MAX_CACHE_BITS],
+        }
+    }
+
+    #[inline]
+    fn add(&mut self, argb: u32, hash: u32) {
+        self.alpha[(argb >> 24) as usize] += 1;
+        self.red[(argb >> 16) as usize & 0xff] += 1;
+        self.green[(argb >> 8) as usize & 0xff] += 1;
+        self.blue[argb as usize & 0xff] += 1;
+        self.slots[(hash >> (32 - u32::from(MAX_CACHE_BITS))) as usize] += 1;
+    }
+
+    fn accumulate(&mut self, other: &Self) {
+        let channels = [
+            (&mut self.alpha, &other.alpha),
+            (&mut self.red, &other.red),
+            (&mut self.green, &other.green),
+            (&mut self.blue, &other.blue),
+        ];
+        for (total, counts) in channels {
+            total.iter_mut().zip(counts).for_each(|(t, c)| *t += c);
+        }
+        self.slots
+            .iter_mut()
+            .zip(&other.slots)
+            .for_each(|(t, c)| *t += c);
+    }
+
+    /// Returns `base` with these hits moved from literals to cache indices of
+    /// a cache of `cache_bits` bits.
+    fn apply(&self, base: &Histogram, cache_bits: u8) -> Histogram {
+        let mut histogram = base.with_cache_bits(cache_bits);
+        let channels = [
+            (&mut histogram.alpha[..], &self.alpha),
+            (&mut histogram.red[..], &self.red),
+            (&mut histogram.green[..256], &self.green),
+            (&mut histogram.blue[..], &self.blue),
+        ];
+        for (counts, hits) in channels {
+            counts.iter_mut().zip(hits).for_each(|(c, h)| *c -= h);
+        }
+        let shift = MAX_CACHE_BITS - cache_bits;
+        for (slot, &count) in self.slots.iter().enumerate() {
+            histogram.green[NUM_GREEN_SYMBOLS + (slot >> shift)] += count;
+        }
+        histogram
+    }
 }
 
 #[cfg(test)]
@@ -217,16 +319,24 @@ mod tests {
 
     #[test]
     fn single_pass_histograms_match_direct_counts() {
-        for (len, colors, width) in [(1, 1, 1), (3000, 2, 30), (8000, 50, 100), (8000, 4000, 64)] {
-            let argb = pseudo_random_image(len, colors);
-            let refs = parse_lz77(&argb, width);
-            let histograms = histograms_for_cache_sizes(&refs, &argb);
-            for (bits, histogram) in histograms.iter().enumerate() {
-                assert_eq!(
-                    *histogram,
-                    Histogram::from_refs(&refs, &argb, bits as u8),
-                    "cache bits {bits}"
-                );
+        let cases = [(1, 1, 1), (3000, 2, 30), (8000, 50, 100), (8000, 4000, 64)];
+        for (len, colors, width) in cases {
+            for with_zeros in [false, true] {
+                let mut argb = pseudo_random_image(len, colors);
+                if with_zeros {
+                    // Black pixels start out in every cache slot.
+                    argb.iter_mut().step_by(3).for_each(|p| *p = 0);
+                }
+                let refs = parse_lz77(&argb, width);
+                let base = Histogram::from_refs(&refs, &argb, 0);
+                let histograms = histograms_for_cache_sizes(&refs, &argb, &base);
+                for (bits, histogram) in histograms.iter().enumerate() {
+                    assert_eq!(
+                        *histogram,
+                        Histogram::from_refs(&refs, &argb, bits as u8),
+                        "cache bits {bits}"
+                    );
+                }
             }
         }
     }

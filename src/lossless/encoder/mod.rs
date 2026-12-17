@@ -172,16 +172,6 @@ impl Histogram {
         }
     }
 
-    /// Turns one counted literal `argb` into a hit at color cache `index`.
-    #[inline]
-    fn move_literal_to_cache(&mut self, argb: u32, index: usize) {
-        self.alpha[(argb >> 24) as usize] -= 1;
-        self.red[(argb >> 16) as usize & 0xff] -= 1;
-        self.green[(argb >> 8) as usize & 0xff] -= 1;
-        self.blue[argb as usize & 0xff] -= 1;
-        self.green[NUM_GREEN_SYMBOLS + index] += 1;
-    }
-
     /// Exact size in bits of the five prefix codes and of the symbols and extra
     /// bits they encode.
     fn cost(&self) -> u64 {
@@ -406,21 +396,29 @@ pub(crate) fn encode_frame_lossless<W: Write>(
     // Parse into literals and backward references with each strategy and keep
     // the one that encodes smallest. Like libwebp, compare them without color
     // cache, then pick the best cache size for the winner only.
-    let refs = [tokenize_runs(&argb), parse_lz77(&argb, width as usize)]
+    let (refs, histogram_without_cache) = [tokenize_runs(&argb), parse_lz77(&argb, width as usize)]
         .into_iter()
-        .min_by_key(|refs| Histogram::from_refs(refs, &argb, 0).cost())
+        .map(|refs| {
+            let histogram = Histogram::from_refs(&refs, &argb, 0);
+            (refs, histogram)
+        })
+        .min_by_key(|(_, histogram)| histogram.cost())
         .unwrap();
-    let cache_bits = histograms_for_cache_sizes(&refs, &argb)
+    let mut histograms = histograms_for_cache_sizes(&refs, &argb, &histogram_without_cache);
+    let cache_bits = histograms
         .iter()
         .enumerate()
         .map(|(bits, histogram)| {
             // Enabling the cache also costs its 4-bit size in the header.
             let header_bits = if bits > 0 { 4 } else { 0 };
-            (bits as u8, histogram.cost() + header_bits)
+            (bits, histogram.cost() + header_bits)
         })
         .min_by_key(|&(_, cost)| cost)
         .unwrap()
         .0;
+    let histogram = histograms.swap_remove(cache_bits);
+    debug_assert!(histogram == Histogram::from_refs(&refs, &argb, cache_bits as u8));
+    let cache_bits = cache_bits as u8;
 
     // color cache
     if cache_bits > 0 {
@@ -434,7 +432,6 @@ pub(crate) fn encode_frame_lossless<W: Write>(
     w.write_bits(0x0, 1)?;
 
     // compute and write huffman codes
-    let histogram = Histogram::from_refs(&refs, &argb, cache_bits);
     let codes = PrefixCodes::write(w, &histogram)?;
 
     // write image data
