@@ -385,11 +385,14 @@ const MAX_LOSSLESS_EFFORT: u8 = 9;
 /// When images with at most 256 colors use color indexing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ColorIndexing {
-    /// Palettes of up to this many colors are used without trying the
-    /// encoding without them.
+    /// Palettes of up to this many colors are used without trying any other
+    /// encoding.
     direct_up_to: usize,
-    /// Larger palettes, of up to this many colors, are tried: the image is
-    /// encoded with and without them, keeping the smaller encoding.
+    /// Images with larger palettes, of up to this many colors, are encoded
+    /// twice, keeping the smaller encoding: with the indices as they are, and
+    /// with a predictor transform applied to them. The second encoding leaves
+    /// out color indexing instead for more than 16 gray levels, or if
+    /// [`EncoderParams::use_predictor_transform`] is not set.
     try_up_to: usize,
     /// Whether to never use the palettes of more than 16 gray levels, where
     /// indexing amounts to leaving out the predictor (see
@@ -422,11 +425,14 @@ struct ColorIndexing {
 /// output.
 ///
 /// Color indexing is used or tried depending on the number of colors of the
-/// image. Trying it encodes the image twice. Up to 16 colors it pays off on
-/// most images, since their indices are packed several to a pixel; on larger
-/// palettes it depends on the image. Images of more than 16 gray levels, whose
-/// indices carry no less information than the levels, are never indexed below
-/// effort 7, and tried from there.
+/// image. Where it is tried, the image is encoded twice: with the indices as
+/// they are, and with a predictor transform applied to them. Which is smaller
+/// depends on the image, and the predictor can also make it much larger; up to
+/// 16 colors, where several indices are packed into a pixel, it helps less
+/// often. Coding the colors without indexing is not tried, as it is rarely
+/// smaller than both. Images of more than 16 gray levels, whose indices carry
+/// no less information than the levels, are never indexed below effort 7; from
+/// there, they are encoded with and without plain indexing.
 ///
 /// The predictor modes apply when [`EncoderParams::use_predictor_transform`]
 /// is set; the 4 common ones are left, top, select and gradient. A single mode
@@ -629,12 +635,16 @@ pub(crate) fn encode_frame_lossless<W: Write>(
     };
     match palette {
         Some(palette) if palette.len() <= direct_up_to => {
-            write_image(w, argb, width, Transforms::ColorIndexing(&palette), &effort)?;
+            let transforms = Transforms::ColorIndexing {
+                palette: &palette,
+                predictor: false,
+            };
+            write_image(w, argb, width, transforms, &effort)?;
         }
         Some(palette) if palette.len() <= try_up_to => {
-            // Color indexing usually wins, but not always: for example on
-            // smooth gradients with many shades the predictor can do better.
-            // Encode both and keep the smaller.
+            // Repeated patterns are best left to LZ77, while on smooth areas
+            // neighboring indices are close and the predictor does better.
+            // Encode both ways and keep the smaller.
             let encode = |argb: Vec<u32>, transforms: Transforms<'_>| -> io::Result<Vec<u8>> {
                 let mut body = BitWriter {
                     writer: Vec::new(),
@@ -645,12 +655,22 @@ pub(crate) fn encode_frame_lossless<W: Write>(
                 body.flush()?;
                 Ok(body.writer)
             };
-            let spatial = encode(argb.clone(), spatial)?;
-            let indexed = encode(argb, Transforms::ColorIndexing(&palette))?;
-            let body = if indexed.len() <= spatial.len() {
-                indexed
+            let indexed = |predictor| Transforms::ColorIndexing {
+                palette: &palette,
+                predictor,
+            };
+            // Gray levels are as smooth as their indices, and need no table.
+            let alternative = if params.use_predictor_transform && palette.is_worth_trying() {
+                indexed(true)
             } else {
                 spatial
+            };
+            let plain = encode(argb.clone(), indexed(false))?;
+            let alternative = encode(argb, alternative)?;
+            let body = if plain.len() <= alternative.len() {
+                plain
+            } else {
+                alternative
             };
             // The header is 40 bits, or empty with implicit dimensions, so the
             // body starts on a byte boundary.
@@ -667,8 +687,12 @@ pub(crate) fn encode_frame_lossless<W: Write>(
 
 /// The transforms applied to an image before entropy coding.
 enum Transforms<'a> {
-    /// Color indexing with this palette.
-    ColorIndexing(&'a Palette),
+    /// Color indexing with this palette, then optionally a predictor transform
+    /// on the indices.
+    ColorIndexing {
+        palette: &'a Palette,
+        predictor: bool,
+    },
     /// Subtract green, then optionally a predictor transform, then a color
     /// transform.
     Spatial { predictor: bool },
@@ -685,7 +709,7 @@ fn write_image<W: Write>(
     effort: &Effort,
 ) -> io::Result<()> {
     match transforms {
-        Transforms::ColorIndexing(palette) => {
+        Transforms::ColorIndexing { palette, predictor } => {
             // color indexing transform
             w.write_bits(0b111, 3)?;
             w.write_bits(palette.len() as u64 - 1, 8)?;
@@ -694,6 +718,16 @@ fn write_image<W: Write>(
 
             argb = palette.index(&argb, width);
             width = palette.packed_width(width);
+
+            if predictor {
+                // The top-left pixel is predicted as opaque black. The decoder
+                // ignores the alpha of the indices: making them opaque too
+                // leaves zero as the only alpha residual, which costs no bits.
+                for pixel in &mut argb {
+                    *pixel |= 0xff00_0000;
+                }
+                write_predictor_transform(w, &mut argb, width, effort)?;
+            }
         }
         Transforms::Spatial { predictor } => {
             // Transforms are written in the order the encoder applies them;
@@ -707,17 +741,7 @@ fn write_image<W: Write>(
 
             // predictor transform
             if predictor {
-                let bits = if effort.predictor_modes.len() == 1 {
-                    SINGLE_PREDICTOR_BITS
-                } else {
-                    PREDICTOR_BITS
-                };
-                let modes =
-                    apply_predictor_transform(&mut argb, width, bits, effort.predictor_modes);
-                w.write_bits(0b001, 3)?;
-                w.write_bits(u64::from(bits - 2), 3)?;
-                let modes_width = width.div_ceil(1 << bits);
-                write_entropy_coded_image(w, &modes, modes_width, false, effort)?;
+                write_predictor_transform(w, &mut argb, width, effort)?;
             }
 
             // color transform, applied to the residuals of the predictor
@@ -743,6 +767,26 @@ fn write_image<W: Write>(
     w.write_bits(0x0, 1)?;
 
     write_entropy_coded_image(w, &argb, width, true, effort)
+}
+
+/// Replaces the pixels of `argb`, an image `width` pixels wide, by their
+/// residuals from a predictor transform, and writes the transform.
+fn write_predictor_transform<W: Write>(
+    w: &mut BitWriter<W>,
+    argb: &mut Vec<u32>,
+    width: usize,
+    effort: &Effort,
+) -> io::Result<()> {
+    let bits = if effort.predictor_modes.len() == 1 {
+        SINGLE_PREDICTOR_BITS
+    } else {
+        PREDICTOR_BITS
+    };
+    let modes = apply_predictor_transform(argb, width, bits, effort.predictor_modes);
+    w.write_bits(0b001, 3)?;
+    w.write_bits(u64::from(bits - 2), 3)?;
+    let modes_width = width.div_ceil(1 << bits);
+    write_entropy_coded_image(w, &modes, modes_width, false, effort)
 }
 
 /// Writes an entropy-coded image: its color cache size, the (absent) meta
@@ -1074,6 +1118,78 @@ mod tests {
                         &decoded, rgba,
                         "effort {lossless_effort}, predictor {use_predictor_transform}"
                     );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn predictor_on_indices_roundtrips() {
+        // Smooth ramps over palettes of every packing, on widths that do not
+        // fill the last packed pixel. The colors are unrelated to each other,
+        // so that only the indices are smooth.
+        for colors in [2u32, 4, 16, 17, 256] {
+            let (width, height) = (83u32, 61u32);
+            let mut palette: Vec<u32> = (0..colors)
+                .map(|i| (i << 24) | (i.wrapping_mul(0x9e37_79b9) >> 8))
+                .collect();
+            palette.sort_unstable();
+            let rgba: Vec<u8> = (0..width * height)
+                .flat_map(|pos| {
+                    let (x, y) = (pos % width, pos / width);
+                    let index = (x * x / 16 + y * y / 8 + x * y / 32) % colors;
+                    let [a, r, g, b] = palette[index as usize].to_be_bytes();
+                    [r, g, b, a]
+                })
+                .collect();
+            let argb: Vec<u32> = rgba
+                .chunks_exact(4)
+                .map(|p| u32::from_be_bytes([p[3], p[0], p[1], p[2]]))
+                .collect();
+            let palette = Palette::new(&argb).unwrap();
+            assert_eq!(palette.len(), colors as usize);
+
+            for lossless_effort in [1, 5, 9] {
+                let effort = Effort::new(lossless_effort);
+                let encode = |predictor| {
+                    let mut w = BitWriter {
+                        writer: Vec::new(),
+                        buffer: 0,
+                        nbits: 0,
+                    };
+                    w.write_bits(0x2f, 8).unwrap();
+                    w.write_bits(u64::from(width) - 1, 14).unwrap();
+                    w.write_bits(u64::from(height) - 1, 14).unwrap();
+                    w.write_bits(1, 1).unwrap(); // alpha used
+                    w.write_bits(0, 3).unwrap(); // version
+                    let transforms = Transforms::ColorIndexing {
+                        palette: &palette,
+                        predictor,
+                    };
+                    write_image(&mut w, argb.clone(), width as usize, transforms, &effort).unwrap();
+                    w.flush().unwrap();
+                    w.writer
+                };
+                let predicted = encode(true);
+                let mut decoded = vec![0; rgba.len()];
+                crate::lossless::LosslessDecoder::new(std::io::Cursor::new(&predicted))
+                    .decode_frame(width, height, false, &mut decoded)
+                    .unwrap();
+                assert_eq!(decoded, rgba, "{colors} colors, effort {lossless_effort}");
+
+                // One index per pixel: the predictor must pay off here, and be
+                // the one the encoder keeps where it tries both.
+                if colors == 256 && lossless_effort >= 5 {
+                    assert!(predicted.len() < encode(false).len());
+                    let params = EncoderParams {
+                        lossless_effort,
+                        ..EncoderParams::default()
+                    };
+                    let mut out = Vec::new();
+                    let color = ColorType::Rgba8;
+                    encode_frame_lossless(&mut out, &rgba, width, height, color, params, false)
+                        .unwrap();
+                    assert_eq!(out, predicted);
                 }
             }
         }
