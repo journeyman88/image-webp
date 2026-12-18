@@ -13,9 +13,8 @@ pub(super) const ALL_MODES: &[u8] = &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 
 /// Left, top, select and gradient (clamped `left + top - top_left`): on the
 /// test images, these four keep most of the gain of trying every mode.
 pub(super) const COMMON_MODES: &[u8] = &[1, 2, 11, 12];
-/// Select alone: of the single modes measured on the test images (left,
-/// select and gradient), the one that gives the smallest output.
-pub(super) const SELECT_MODE: &[u8] = &[11];
+/// Top alone, the cheapest mode to compute along with left.
+pub(super) const TOP_MODE: &[u8] = &[2];
 
 /// Prediction of the top-left pixel, and of mode 0: opaque black.
 const BLACK: u32 = 0xff00_0000;
@@ -140,6 +139,22 @@ fn predict_at(argb: &[u32], width: usize, pos: usize, x: usize, mode: u8) -> u32
     }
 }
 
+/// Replaces the pixels by their residuals for the top predictor everywhere.
+fn subtract_top(argb: &mut [u32], width: usize) {
+    // From the last pixel to the first, so that predictions still find the
+    // original pixels.
+    for y in (1..argb.len() / width).rev() {
+        let (top, current) = argb[(y - 1) * width..][..2 * width].split_at_mut(width);
+        for (pixel, &top) in current.iter_mut().zip(&*top) {
+            *pixel = sub_pixels(*pixel, top);
+        }
+    }
+    for x in (1..width).rev() {
+        argb[x] = sub_pixels(argb[x], argb[x - 1]);
+    }
+    argb[0] = sub_pixels(argb[0], BLACK);
+}
+
 /// Number of blocks of `1 << bits` pixels needed to cover `size` pixels.
 fn blocks(size: usize, bits: u8) -> usize {
     size.div_ceil(1 << bits)
@@ -165,6 +180,11 @@ pub(super) fn apply_predictor_transform(
     let height = argb.len() / width;
     let (blocks_x, blocks_y) = (blocks(width, bits), blocks(height, bits));
     let block_size = 1 << bits;
+
+    if candidates == TOP_MODE {
+        subtract_top(argb, width);
+        return vec![u32::from(TOP_MODE[0]) << 8; blocks_x * blocks_y];
+    }
 
     let pixels: &[u32] = argb;
     let mut channels = [(); 4].map(|()| SymbolCosts::new());
@@ -394,7 +414,7 @@ mod tests {
                         smooth ^ (next() & 0x0303_0303)
                     })
                     .collect();
-                for candidates in [ALL_MODES, COMMON_MODES, SELECT_MODE, &[3, 13]] {
+                for candidates in [ALL_MODES, COMMON_MODES, TOP_MODE, &[3, 13]] {
                     let mut residuals = argb.clone();
                     let modes = apply_predictor_transform(&mut residuals, width, bits, candidates);
                     assert_eq!(modes.len(), blocks(width, bits) * blocks(height, bits));

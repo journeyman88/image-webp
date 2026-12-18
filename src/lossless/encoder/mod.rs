@@ -10,7 +10,7 @@ use cross_color::{apply_cross_color_transform, Multipliers};
 use huffman::{huffman_cost, write_huffman_tree};
 use lz77::{parse_lz77, Lz77Params};
 use meta_prefix_codes::{cluster_histograms, for_each_placed_symbol, MetaPrefixParams};
-use predictor::{apply_predictor_transform, ALL_MODES, COMMON_MODES, SELECT_MODE};
+use predictor::{apply_predictor_transform, ALL_MODES, COMMON_MODES, TOP_MODE};
 
 mod backward_refs;
 mod color_cache;
@@ -29,6 +29,9 @@ mod predictor;
 /// smaller than 3 and 0.7% smaller than 4, for about 5% more encoding time
 /// per step.
 const PREDICTOR_BITS: u8 = 2;
+/// Size of the blocks of the predictor transform when they all use the same
+/// predictor, in bits: the largest the format allows.
+const SINGLE_PREDICTOR_BITS: u8 = 9;
 /// Size of the blocks of the color transform, in bits.
 ///
 /// Measured on the test images: 3 is about 0.2% smaller than 2, 1.4% smaller
@@ -388,26 +391,29 @@ struct ColorIndexing {
     /// Larger palettes, of up to this many colors, are tried: the image is
     /// encoded with and without them, keeping the smaller encoding.
     try_up_to: usize,
-    /// Whether to leave out of the tries the palettes of more than 16 gray
-    /// levels, where indexing amounts to leaving out the predictor (see
+    /// Whether to never use the palettes of more than 16 gray levels, where
+    /// indexing amounts to leaving out the predictor (see
     /// [`Palette::is_worth_trying`]).
     skip_gray_levels: bool,
 }
 
 /// The encoder settings of one value of [`EncoderParams::lossless_effort`].
 ///
-/// | effort | parsing                   | color cache | color indexing          | predictor modes | color transform |
-/// |--------|---------------------------|-------------|-------------------------|-----------------|-----------------|
-/// | 0      | runs only                 | no          | used up to 16 colors    | select          | no              |
-/// | 1      | LZ77, left and above only | no          | tried up to 16 colors   | select          | yes             |
-/// | 2      | LZ77, left and above only | yes         | tried up to 16 colors   | select          | yes             |
-/// | 3      | LZ77, chain 1, lazy       | yes         | tried up to 16 colors   | 4 common        | yes             |
-/// | 4      | LZ77, chain 4, lazy       | yes         | tried, but gray levels  | 4 common        | yes             |
-/// | 5      | LZ77, chain 12, lazy      | yes         | tried, but gray levels  | all 14          | yes             |
-/// | 6      | LZ77, chain 24, lazy      | yes         | tried, but gray levels  | all 14          | yes             |
-/// | 7      | LZ77, chain 32, lazy      | yes         | tried, but gray levels  | all 14          | yes             |
-/// | 8      | LZ77, chain 48, lazy      | yes         | always tried            | all 14          | yes             |
-/// | 9      | LZ77, chain 64, lazy      | yes         | always tried            | all 14          | yes             |
+/// | effort | parsing                   | color cache | color indexing: used | tried     | predictor modes | color transform |
+/// |--------|---------------------------|-------------|----------------------|-----------|-----------------|-----------------|
+/// | 0      | runs only                 | no          | never                | never     | top             | no              |
+/// | 1      | LZ77, left and above only | no          | up to 256            | never     | top             | yes             |
+/// | 2      | LZ77, left and above only | yes         | up to 256            | never     | top             | yes             |
+/// | 3      | LZ77, chain 1, lazy       | yes         | up to 256            | never     | 4 common        | yes             |
+/// | 4      | LZ77, chain 4, lazy       | yes         | up to 16             | 17 to 256 | 4 common        | yes             |
+/// | 5      | LZ77, chain 12, lazy      | yes         | up to 16             | 17 to 256 | 4 common        | yes             |
+/// | 6      | LZ77, chain 24, lazy      | yes         | up to 16             | 17 to 256 | all 14          | yes             |
+/// | 7      | LZ77, chain 32, lazy      | yes         | never                | up to 256 | all 14          | yes             |
+/// | 8      | LZ77, chain 48, lazy      | yes         | never                | up to 256 | all 14          | yes             |
+/// | 9      | LZ77, chain 64, lazy      | yes         | never                | up to 256 | all 14          | yes             |
+///
+/// Effort 0 only applies the subtract green transform, a fixed predictor and
+/// run-length coding.
 ///
 /// Each parsing step was chosen on the test images for the best size
 /// reduction per unit of encoding time. The color cache costs little time for
@@ -415,10 +421,12 @@ struct ColorIndexing {
 /// than the largest barely save time. Chains longer than 64 found no smaller
 /// output.
 ///
-/// Color indexing applies to images with at most 256 colors. Trying it
-/// encodes the image twice. Used without trying, it pays off on most images
-/// with up to 16 colors, whose indices are packed several to a pixel, but not
-/// on larger palettes. "Gray levels" are palettes of more than 16 gray levels.
+/// Color indexing is used or tried depending on the number of colors of the
+/// image. Trying it encodes the image twice. Up to 16 colors it pays off on
+/// most images, since their indices are packed several to a pixel; on larger
+/// palettes it depends on the image. Images of more than 16 gray levels, whose
+/// indices carry no less information than the levels, are never indexed below
+/// effort 7, and tried from there.
 ///
 /// The predictor modes apply when [`EncoderParams::use_predictor_transform`]
 /// is set; the 4 common ones are left, top, select and gradient. A single mode
@@ -484,9 +492,9 @@ impl Effort {
             _ => (lz77(64, true), MAX_CACHE_BITS),
         };
         let (direct_up_to, try_up_to, skip_gray_levels) = match lossless_effort {
-            0 => (16, 0, true),
-            1..=3 => (0, 16, true),
-            4..=7 => (0, MAX_PALETTE_SIZE, true),
+            0 => (0, 0, true),
+            1..=3 => (MAX_PALETTE_SIZE, 0, true),
+            4..=6 => (16, MAX_PALETTE_SIZE, true),
             _ => (0, MAX_PALETTE_SIZE, false),
         };
         let color_indexing = ColorIndexing {
@@ -495,9 +503,9 @@ impl Effort {
             skip_gray_levels,
         };
         let (predictor_modes, color_transform) = match lossless_effort {
-            0 => (SELECT_MODE, false),
-            1 | 2 => (SELECT_MODE, true),
-            3 | 4 => (COMMON_MODES, true),
+            0 => (TOP_MODE, false),
+            1 | 2 => (TOP_MODE, true),
+            3..=5 => (COMMON_MODES, true),
             _ => (ALL_MODES, true),
         };
         let meta = |block_bits, max_blocks, refinements| {
@@ -615,7 +623,7 @@ pub(crate) fn encode_frame_lossless<W: Write>(
         skip_gray_levels,
     } = effort.color_indexing;
     let palette = if direct_up_to.max(try_up_to) > 0 {
-        Palette::new(&argb)
+        Palette::new(&argb).filter(|palette| !skip_gray_levels || palette.is_worth_trying())
     } else {
         None
     };
@@ -623,9 +631,7 @@ pub(crate) fn encode_frame_lossless<W: Write>(
         Some(palette) if palette.len() <= direct_up_to => {
             write_image(w, argb, width, Transforms::ColorIndexing(&palette), &effort)?;
         }
-        Some(palette)
-            if palette.len() <= try_up_to && (!skip_gray_levels || palette.is_worth_trying()) =>
-        {
+        Some(palette) if palette.len() <= try_up_to => {
             // Color indexing usually wins, but not always: for example on
             // smooth gradients with many shades the predictor can do better.
             // Encode both and keep the smaller.
@@ -701,15 +707,16 @@ fn write_image<W: Write>(
 
             // predictor transform
             if predictor {
-                let modes = apply_predictor_transform(
-                    &mut argb,
-                    width,
-                    PREDICTOR_BITS,
-                    effort.predictor_modes,
-                );
+                let bits = if effort.predictor_modes.len() == 1 {
+                    SINGLE_PREDICTOR_BITS
+                } else {
+                    PREDICTOR_BITS
+                };
+                let modes =
+                    apply_predictor_transform(&mut argb, width, bits, effort.predictor_modes);
                 w.write_bits(0b001, 3)?;
-                w.write_bits(u64::from(PREDICTOR_BITS - 2), 3)?;
-                let modes_width = width.div_ceil(1 << PREDICTOR_BITS);
+                w.write_bits(u64::from(bits - 2), 3)?;
+                let modes_width = width.div_ceil(1 << bits);
                 write_entropy_coded_image(w, &modes, modes_width, false, effort)?;
             }
 
@@ -755,24 +762,35 @@ fn write_entropy_coded_image<W: Write>(
     let Parsed {
         refs,
         histogram: histogram_without_cache,
-    } = std::iter::once(tokenize_runs(argb))
-        .chain(effort.lz77.map(|params| parse_lz77(argb, width, params)))
-        .min_by_key(|parsed| parsed.histogram.cost())
-        .unwrap();
-    let mut histograms =
-        histograms_for_cache_sizes(&refs, argb, &histogram_without_cache, effort.max_cache_bits);
-    let cache_bits = histograms
-        .iter()
-        .enumerate()
-        .map(|(bits, histogram)| {
-            // Enabling the cache also costs its 4-bit size in the header.
-            let header_bits = if bits > 0 { 4 } else { 0 };
-            (bits, histogram.cost() + header_bits)
-        })
-        .min_by_key(|&(_, cost)| cost)
-        .unwrap()
-        .0;
-    let histogram = histograms.swap_remove(cache_bits);
+    } = match effort.lz77 {
+        None => tokenize_runs(argb),
+        Some(params) => [tokenize_runs(argb), parse_lz77(argb, width, params)]
+            .into_iter()
+            .min_by_key(|parsed| parsed.histogram.cost())
+            .unwrap(),
+    };
+    let (cache_bits, histogram) = if effort.max_cache_bits == 0 {
+        (0, histogram_without_cache)
+    } else {
+        let mut histograms = histograms_for_cache_sizes(
+            &refs,
+            argb,
+            &histogram_without_cache,
+            effort.max_cache_bits,
+        );
+        let cache_bits = histograms
+            .iter()
+            .enumerate()
+            .map(|(bits, histogram)| {
+                // Enabling the cache also costs its 4-bit size in the header.
+                let header_bits = if bits > 0 { 4 } else { 0 };
+                (bits, histogram.cost() + header_bits)
+            })
+            .min_by_key(|&(_, cost)| cost)
+            .unwrap()
+            .0;
+        (cache_bits, histograms.swap_remove(cache_bits))
+    };
     debug_assert!(histogram == Histogram::from_refs(&refs, argb, cache_bits as u8));
     let cache_bits = cache_bits as u8;
 
@@ -924,12 +942,31 @@ mod tests {
         }
         assert_eq!(settings[0].meta_prefix_codes, None);
         assert!(settings[1..].iter().all(|s| s.meta_prefix_codes.is_some()));
-        assert_eq!(settings[0].color_indexing.direct_up_to, 16);
-        assert!(settings[1..]
-            .iter()
-            .all(|s| s.color_indexing.direct_up_to == 0));
-        // The default keeps the settings the encoder had before the parameter,
-        // with meta prefix codes added.
+        // Effort 0 is the plain encoder: a fixed predictor and runs.
+        assert_eq!(
+            settings[0],
+            Effort {
+                lz77: None,
+                max_cache_bits: 0,
+                color_indexing: ColorIndexing {
+                    direct_up_to: 0,
+                    try_up_to: 0,
+                    skip_gray_levels: true,
+                },
+                predictor_modes: TOP_MODE,
+                color_transform: false,
+                meta_prefix_codes: None,
+            }
+        );
+        for s in &settings[1..] {
+            // Every image of at most 256 colors is at least considered.
+            let ColorIndexing {
+                direct_up_to,
+                try_up_to,
+                ..
+            } = s.color_indexing;
+            assert_eq!(direct_up_to.max(try_up_to), MAX_PALETTE_SIZE, "{s:?}");
+        }
         assert_eq!(
             Effort::new(EncoderParams::default().lossless_effort),
             Effort {
@@ -939,11 +976,11 @@ mod tests {
                 }),
                 max_cache_bits: MAX_CACHE_BITS,
                 color_indexing: ColorIndexing {
-                    direct_up_to: 0,
+                    direct_up_to: 16,
                     try_up_to: MAX_PALETTE_SIZE,
                     skip_gray_levels: true,
                 },
-                predictor_modes: ALL_MODES,
+                predictor_modes: COMMON_MODES,
                 color_transform: true,
                 meta_prefix_codes: Some(MetaPrefixParams {
                     block_bits: 4,
@@ -973,8 +1010,8 @@ mod tests {
             .collect();
         let mut images = vec![(width, height, rows)];
 
-        // Few colors, so that color indexing is tried, plus gray levels only,
-        // which effort 8 and above alone try to index.
+        // Few colors, so that color indexing is used, plus gray levels only,
+        // which effort 7 and above alone try to index.
         let (width, height) = (37, 23);
         let colors = [[255, 0, 0, 255], [0, 200, 0, 255], [9, 9, 9, 0]];
         images.push((
