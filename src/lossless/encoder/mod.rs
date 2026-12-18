@@ -1,11 +1,13 @@
 use std::io::{self, Write};
 
 use crate::{ColorType, EncodingError};
-use backward_refs::{tokenize_runs, Segment};
+use backward_refs::{tokenize_runs, BackwardRef, BackwardRefs, Segment};
 use huffman::{write_huffman_tree, write_single_entry_huffman_tree};
+use meta_prefix_codes::{cluster_histograms, for_each_token, MetaPrefixParams, Token};
 
 mod backward_refs;
 mod huffman;
+mod meta_prefix_codes;
 
 struct BitWriter<W> {
     writer: W,
@@ -36,6 +38,17 @@ impl<W: Write> BitWriter<W> {
         Ok(())
     }
 
+    /// Appends everything written to `other`, which need not end on a byte
+    /// boundary.
+    fn append(&mut self, other: &BitWriter<Vec<u8>>) -> io::Result<()> {
+        for chunk in other.writer.chunks(7) {
+            let mut bytes = [0; 8];
+            bytes[..chunk.len()].copy_from_slice(chunk);
+            self.write_bits(u64::from_le_bytes(bytes), chunk.len() as u8 * 8)?;
+        }
+        self.write_bits(other.buffer, other.nbits)
+    }
+
     fn flush(&mut self) -> io::Result<()> {
         if self.nbits % 8 != 0 {
             self.write_bits(0, 8 - self.nbits % 8)?;
@@ -48,6 +61,21 @@ impl<W: Write> BitWriter<W> {
             self.nbits = 0;
         }
         Ok(())
+    }
+}
+
+impl BitWriter<Vec<u8>> {
+    const fn new() -> Self {
+        Self {
+            writer: Vec::new(),
+            buffer: 0,
+            nbits: 0,
+        }
+    }
+
+    /// Number of bits written so far.
+    fn bit_len(&self) -> usize {
+        self.writer.len() * 8 + usize::from(self.nbits)
     }
 }
 
@@ -109,29 +137,73 @@ struct Histogram {
 }
 
 impl Histogram {
-    fn from_segments<'a>(segments: impl Iterator<Item = Segment<'a>>) -> Self {
-        let mut histogram = Self {
+    const fn new() -> Self {
+        Self {
             green: [0; NUM_GREEN_SYMBOLS],
             red: [0; 256],
             blue: [0; 256],
             alpha: [0; 256],
             distance: [0; NUM_DISTANCE_SYMBOLS],
-        };
+        }
+    }
+
+    fn from_segments<'a>(segments: impl Iterator<Item = Segment<'a>>) -> Self {
+        let mut histogram = Self::new();
         for segment in segments {
             for &argb in segment.literals {
-                histogram.alpha[(argb >> 24) as usize] += 1;
-                histogram.red[(argb >> 16) as usize & 0xff] += 1;
-                histogram.green[(argb >> 8) as usize & 0xff] += 1;
-                histogram.blue[argb as usize & 0xff] += 1;
+                histogram.add_literal(argb);
             }
             if let Some(backward_ref) = segment.backward_ref {
-                let (length_symbol, _, _) = prefix_encode(u32::from(backward_ref.len));
-                histogram.green[256 + length_symbol as usize] += 1;
-                let (distance_symbol, _, _) = prefix_encode(backward_ref.code);
-                histogram.distance[distance_symbol as usize] += 1;
+                histogram.add_copy(backward_ref);
             }
         }
         histogram
+    }
+
+    #[inline(always)]
+    fn add_literal(&mut self, argb: u32) {
+        self.alpha[(argb >> 24) as usize] += 1;
+        self.red[(argb >> 16) as usize & 0xff] += 1;
+        self.green[(argb >> 8) as usize & 0xff] += 1;
+        self.blue[argb as usize & 0xff] += 1;
+    }
+
+    #[inline(always)]
+    fn add_copy(&mut self, backward_ref: BackwardRef) {
+        let (length_symbol, _, _) = prefix_encode(u32::from(backward_ref.len));
+        self.green[256 + length_symbol as usize] += 1;
+        let (distance_symbol, _, _) = prefix_encode(backward_ref.code);
+        self.distance[distance_symbol as usize] += 1;
+    }
+
+    /// Adds the counts of `other`.
+    fn add(&mut self, other: &Self) {
+        for (counts, other_counts) in self.alphabets_mut().into_iter().zip(other.alphabets()) {
+            for (count, &other_count) in counts.iter_mut().zip(other_counts) {
+                *count += other_count;
+            }
+        }
+    }
+
+    /// The counts of the five alphabets, in the order their codes are written.
+    fn alphabets(&self) -> [&[u32]; 5] {
+        [
+            &self.green,
+            &self.red,
+            &self.blue,
+            &self.alpha,
+            &self.distance,
+        ]
+    }
+
+    fn alphabets_mut(&mut self) -> [&mut [u32]; 5] {
+        [
+            &mut self.green,
+            &mut self.red,
+            &mut self.blue,
+            &mut self.alpha,
+            &mut self.distance,
+        ]
     }
 }
 
@@ -168,43 +240,144 @@ impl<const N: usize> PrefixCode<N> {
     }
 }
 
-/// Writes the entropy-coded pixel stream.
-fn write_segments<'a, W: Write>(
-    w: &mut BitWriter<W>,
-    segments: impl Iterator<Item = Segment<'a>>,
-    green: &PrefixCode<NUM_GREEN_SYMBOLS>,
-    red: &PrefixCode<256>,
-    blue: &PrefixCode<256>,
-    alpha: &PrefixCode<256>,
-    distance: &PrefixCode<NUM_DISTANCE_SYMBOLS>,
-) -> io::Result<()> {
-    for segment in segments {
-        for &argb in segment.literals {
-            // The four channel codes are at most 15 bits each, so they fit in one write.
-            let (green_code, green_len) = green.get((argb >> 8) as usize & 0xff);
-            let (red_code, red_len) = red.get((argb >> 16) as usize & 0xff);
-            let (blue_code, blue_len) = blue.get(argb as usize & 0xff);
-            let (alpha_code, alpha_len) = alpha.get((argb >> 24) as usize);
+/// The five prefix codes of one group.
+struct PrefixCodes {
+    green: PrefixCode<NUM_GREEN_SYMBOLS>,
+    red: PrefixCode<256>,
+    blue: PrefixCode<256>,
+    alpha: PrefixCode<256>,
+    distance: PrefixCode<NUM_DISTANCE_SYMBOLS>,
+}
 
-            let code = green_code
-                | (red_code << green_len)
-                | (blue_code << (green_len + red_len))
-                | (alpha_code << (green_len + red_len + blue_len));
-            w.write_bits(code, green_len + red_len + blue_len + alpha_len)?;
-        }
-        if let Some(backward_ref) = segment.backward_ref {
-            let (symbol, extra_bits, extra_value) = prefix_encode(u32::from(backward_ref.len));
-            let (symbol_code, symbol_len) = green.get(256 + symbol as usize);
-            w.write_bits(symbol_code, symbol_len)?;
-            w.write_bits(u64::from(extra_value), extra_bits)?;
+impl PrefixCodes {
+    /// Builds the codes from `histogram` and writes them to the bitstream.
+    fn write<W: Write>(w: &mut BitWriter<W>, histogram: &Histogram) -> io::Result<Self> {
+        let mut codes = Self {
+            green: PrefixCode::new(),
+            red: PrefixCode::new(),
+            blue: PrefixCode::new(),
+            alpha: PrefixCode::new(),
+            distance: PrefixCode::new(),
+        };
+        // Channels that are constant (red and blue of gray images, alpha of
+        // opaque ones) have a single symbol, which is written as a zero-cost
+        // simple code.
+        codes.green.write_tree(w, &histogram.green)?;
+        codes.red.write_tree(w, &histogram.red)?;
+        codes.blue.write_tree(w, &histogram.blue)?;
+        codes.alpha.write_tree(w, &histogram.alpha)?;
+        codes.distance.write_tree(w, &histogram.distance)?;
+        Ok(codes)
+    }
 
-            let (symbol, extra_bits, extra_value) = prefix_encode(backward_ref.code);
-            let (symbol_code, symbol_len) = distance.get(symbol as usize);
-            w.write_bits(symbol_code, symbol_len)?;
-            w.write_bits(u64::from(extra_value), extra_bits)?;
+    #[inline(always)]
+    fn write_token<W: Write>(&self, w: &mut BitWriter<W>, token: Token) -> io::Result<()> {
+        match token {
+            Token::Literal(argb) => {
+                // The four channel codes are at most 15 bits each, so they fit
+                // in one write.
+                let (green_code, green_len) = self.green.get((argb >> 8) as usize & 0xff);
+                let (red_code, red_len) = self.red.get((argb >> 16) as usize & 0xff);
+                let (blue_code, blue_len) = self.blue.get(argb as usize & 0xff);
+                let (alpha_code, alpha_len) = self.alpha.get((argb >> 24) as usize);
+
+                let code = green_code
+                    | (red_code << green_len)
+                    | (blue_code << (green_len + red_len))
+                    | (alpha_code << (green_len + red_len + blue_len));
+                w.write_bits(code, green_len + red_len + blue_len + alpha_len)
+            }
+            Token::Copy(backward_ref) => {
+                let (symbol, extra_bits, extra_value) = prefix_encode(u32::from(backward_ref.len));
+                let (symbol_code, symbol_len) = self.green.get(256 + symbol as usize);
+                w.write_bits(symbol_code, symbol_len)?;
+                w.write_bits(u64::from(extra_value), extra_bits)?;
+
+                let (symbol, extra_bits, extra_value) = prefix_encode(backward_ref.code);
+                let (symbol_code, symbol_len) = self.distance.get(symbol as usize);
+                w.write_bits(symbol_code, symbol_len)?;
+                w.write_bits(u64::from(extra_value), extra_bits)
+            }
         }
     }
-    Ok(())
+}
+
+/// Writes the prefix codes and the pixel stream of an entropy-coded image,
+/// which follow its color cache and meta prefix code fields.
+fn write_pixels<W: Write>(w: &mut BitWriter<W>, argb: &[u32]) -> io::Result<()> {
+    let refs = tokenize_runs(argb);
+    let histogram = Histogram::from_segments(refs.segments(argb));
+    let codes = PrefixCodes::write(w, &histogram)?;
+    // The position of the symbols only matters with meta prefix codes.
+    for_each_token(&refs, argb, usize::MAX, |_, _, token| {
+        codes.write_token(w, token)
+    })
+}
+
+/// Writes the main image from its meta prefix code field on, with a single
+/// group of prefix codes.
+fn write_single_group<W: Write>(
+    w: &mut BitWriter<W>,
+    argb: &[u32],
+    refs: &BackwardRefs,
+) -> io::Result<()> {
+    w.write_bits(0x0, 1)?; // no meta prefix codes
+    let histogram = Histogram::from_segments(refs.segments(argb));
+    let codes = PrefixCodes::write(w, &histogram)?;
+    // The position of the symbols only matters with meta prefix codes.
+    for_each_token(refs, argb, usize::MAX, |_, _, token| {
+        codes.write_token(w, token)
+    })
+}
+
+/// Writes the main image from its meta prefix code field on: with a single
+/// group of prefix codes, or with meta prefix codes if `params` allows them
+/// and they make the image smaller.
+fn write_main_image<W: Write>(
+    w: &mut BitWriter<W>,
+    argb: &[u32],
+    width: usize,
+    refs: &BackwardRefs,
+    params: Option<MetaPrefixParams>,
+) -> io::Result<()> {
+    let Some(params) = params else {
+        return write_single_group(w, argb, refs);
+    };
+    let clusters = cluster_histograms(refs, argb, width, params);
+    if clusters.histograms.len() == 1 {
+        return write_single_group(w, argb, refs);
+    }
+
+    let mut grouped = BitWriter::new();
+    grouped.write_bits(0x1, 1)?; // meta prefix codes
+    grouped.write_bits(u64::from(clusters.bits - 2), 3)?;
+    // The entropy image stores the group of each block in red (high byte) and
+    // green (low byte); the other channels are left at zero.
+    let entropy_image: Vec<u32> = clusters
+        .block_groups
+        .iter()
+        .map(|&group| u32::from(group) << 8)
+        .collect();
+    grouped.write_bits(0x0, 1)?; // no color cache
+    write_pixels(&mut grouped, &entropy_image)?;
+    let codes = clusters
+        .histograms
+        .iter()
+        .map(|histogram| PrefixCodes::write(&mut grouped, histogram))
+        .collect::<io::Result<Vec<_>>>()?;
+    let (bits, blocks_x) = (clusters.bits, clusters.blocks_x);
+    for_each_token(refs, argb, width, |x, y, token| {
+        let group = clusters.block_groups[(y >> bits) * blocks_x + (x >> bits)];
+        codes[usize::from(group)].write_token(&mut grouped, token)
+    })?;
+
+    let mut single = BitWriter::new();
+    write_single_group(&mut single, argb, refs)?;
+    w.append(if grouped.bit_len() < single.bit_len() {
+        &grouped
+    } else {
+        &single
+    })
 }
 
 /// Allows fine-tuning some encoder parameters.
@@ -229,6 +402,58 @@ pub struct EncoderParams {
 
 /// Highest value of [`EncoderParams::lossless_effort`].
 const MAX_LOSSLESS_EFFORT: u8 = 9;
+
+/// The encoder settings of one value of [`EncoderParams::lossless_effort`].
+///
+/// | effort | meta prefix codes: block size | most blocks | refinements |
+/// |--------|-------------------------------|-------------|-------------|
+/// | 0      | none                          |             |             |
+/// | 1      | 64                            | 2048        | 0           |
+/// | 2      | 32                            | 2048        | 0           |
+/// | 3, 4   | 32                            | 2048        | 2           |
+/// | 5, 6   | 16                            | 2048        | 2           |
+/// | 7, 8   | 16                            | 8192        | 2           |
+/// | 9      | 8                             | 8192        | 2           |
+///
+/// Images with more blocks than the most allowed use larger blocks. Smaller
+/// blocks follow the image more closely, at the cost of clustering more
+/// histograms.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Effort {
+    /// How to look for meta prefix codes; `None` for a single group of
+    /// prefix codes.
+    meta_prefix_codes: Option<MetaPrefixParams>,
+}
+
+impl Effort {
+    /// # Panics
+    ///
+    /// Panics if `lossless_effort` is above [`MAX_LOSSLESS_EFFORT`].
+    fn new(lossless_effort: u8) -> Self {
+        assert!(
+            lossless_effort <= MAX_LOSSLESS_EFFORT,
+            "lossless effort must be between 0 and {MAX_LOSSLESS_EFFORT}"
+        );
+        let meta = |block_bits, max_blocks, refinements| {
+            Some(MetaPrefixParams {
+                block_bits,
+                max_blocks,
+                refinements,
+                max_groups: 256,
+            })
+        };
+        let meta_prefix_codes = match lossless_effort {
+            0 => None,
+            1 => meta(6, 2048, 0),
+            2 => meta(5, 2048, 0),
+            3 | 4 => meta(5, 2048, 2),
+            5 | 6 => meta(4, 2048, 2),
+            7 | 8 => meta(4, 8192, 2),
+            _ => meta(3, 8192, 2),
+        };
+        Self { meta_prefix_codes }
+    }
+}
 
 impl Default for EncoderParams {
     fn default() -> Self {
@@ -273,10 +498,7 @@ pub(crate) fn encode_frame_lossless<W: Write>(
         (u64::from(width) * u64::from(height)).saturating_mul(bytes_per_pixel),
         data.len() as u64
     );
-    assert!(
-        params.lossless_effort <= MAX_LOSSLESS_EFFORT,
-        "lossless effort must be between 0 and {MAX_LOSSLESS_EFFORT}"
-    );
+    let effort = Effort::new(params.lossless_effort);
 
     if width == 0 || width > 16384 || height == 0 || height > 16384 {
         return Err(EncodingError::InvalidDimensions);
@@ -307,9 +529,6 @@ pub(crate) fn encode_frame_lossless<W: Write>(
     w.write_bits(0x0, 1)?;
 
     // color cache
-    w.write_bits(0x0, 1)?;
-
-    // meta-huffman codes
     w.write_bits(0x0, 1)?;
 
     // expand to ARGB (alpha in the most significant byte)
@@ -354,34 +573,7 @@ pub(crate) fn encode_frame_lossless<W: Write>(
 
     // parse into literals and backward references
     let refs = tokenize_runs(&argb);
-
-    let histogram = Histogram::from_segments(refs.segments(&argb));
-
-    // compute and write huffman codes
-    let mut green = PrefixCode::<NUM_GREEN_SYMBOLS>::new();
-    let mut red = PrefixCode::<256>::new();
-    let mut blue = PrefixCode::<256>::new();
-    let mut alpha = PrefixCode::<256>::new();
-    let mut distance = PrefixCode::<NUM_DISTANCE_SYMBOLS>::new();
-
-    // Channels that are constant (red and blue of gray images, alpha of opaque
-    // ones) have a single symbol, which is written as a zero-cost simple code.
-    green.write_tree(w, &histogram.green)?;
-    red.write_tree(w, &histogram.red)?;
-    blue.write_tree(w, &histogram.blue)?;
-    alpha.write_tree(w, &histogram.alpha)?;
-    distance.write_tree(w, &histogram.distance)?;
-
-    // write image data
-    write_segments(
-        w,
-        refs.segments(&argb),
-        &green,
-        &red,
-        &blue,
-        &alpha,
-        &distance,
-    )?;
+    write_main_image(w, &argb, width as usize, &refs, effort.meta_prefix_codes)?;
 
     w.flush()?;
     Ok(())
@@ -433,6 +625,114 @@ mod tests {
     #[should_panic(expected = "lossless effort")]
     fn lossless_effort_above_the_maximum_panics() {
         encode_with_effort(MAX_LOSSLESS_EFFORT + 1);
+    }
+
+    #[test]
+    fn effort_settings_grow_with_effort() {
+        let settings: Vec<Option<MetaPrefixParams>> = (0..=MAX_LOSSLESS_EFFORT)
+            .map(|effort| Effort::new(effort).meta_prefix_codes)
+            .collect();
+        assert_eq!(settings[0], None);
+        for pair in settings[1..].windows(2) {
+            let (a, b) = (pair[0].unwrap(), pair[1].unwrap());
+            assert!(a.block_bits >= b.block_bits, "{pair:?}");
+            assert!(a.max_blocks <= b.max_blocks, "{pair:?}");
+            assert!(a.refinements <= b.refinements, "{pair:?}");
+        }
+    }
+
+    #[test]
+    fn append_keeps_unaligned_bits() {
+        let mut next = 0x1234_5678u32;
+        let mut random = move || {
+            next ^= next << 13;
+            next ^= next >> 17;
+            next ^= next << 5;
+            next
+        };
+        // Writes of random lengths, to two writers split at a random point.
+        let writes: Vec<(u64, u8)> = (0..300)
+            .map(|_| {
+                let nbits = (random() % 33) as u8;
+                (u64::from(random()) & ((1 << nbits) - 1), nbits)
+            })
+            .collect();
+        for split in [0, 1, 17, 150, 300] {
+            let mut whole = BitWriter::new();
+            let (mut first, mut second) = (BitWriter::new(), BitWriter::new());
+            for (i, &(bits, nbits)) in writes.iter().enumerate() {
+                whole.write_bits(bits, nbits).unwrap();
+                let part = if i < split { &mut first } else { &mut second };
+                part.write_bits(bits, nbits).unwrap();
+            }
+            first.append(&second).unwrap();
+            assert_eq!(first.bit_len(), whole.bit_len());
+            first.flush().unwrap();
+            whole.flush().unwrap();
+            assert_eq!(first.writer, whole.writer, "split at {split}");
+        }
+    }
+
+    /// An image whose top half is noise in green only and whose bottom half
+    /// is noise in red and blue only.
+    fn two_halves(width: u32, height: u32) -> Vec<u8> {
+        let mut state = 0x9e37_79b9u32;
+        (0..width * height)
+            .flat_map(|pos| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                let [a, b, c, _] = state.to_le_bytes();
+                if pos < width * height / 2 {
+                    [0, a, 0, 255]
+                } else {
+                    [b, 0, c, 255]
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn meta_prefix_codes_shrink_mixed_images() {
+        let (width, height) = (96, 64);
+        let rgba = two_halves(width, height);
+        let argb: Vec<u32> = rgba
+            .chunks_exact(4)
+            .map(|p| u32::from_be_bytes([p[3], p[0], p[1], p[2]]))
+            .collect();
+        let refs = tokenize_runs(&argb);
+        let params = Effort::new(EncoderParams::default().lossless_effort).meta_prefix_codes;
+        let mut grouped = BitWriter::new();
+        write_main_image(&mut grouped, &argb, width as usize, &refs, params).unwrap();
+        let mut single = BitWriter::new();
+        write_single_group(&mut single, &argb, &refs).unwrap();
+        assert!(grouped.bit_len() < single.bit_len());
+    }
+
+    #[test]
+    fn meta_prefix_codes_roundtrip() {
+        for (width, height) in [(96, 64), (1, 200), (200, 1), (37, 41)] {
+            let rgba = two_halves(width, height);
+            for lossless_effort in 0..=MAX_LOSSLESS_EFFORT {
+                for use_predictor_transform in [false, true] {
+                    let mut webp = Vec::new();
+                    let mut encoder = crate::WebPEncoder::new(&mut webp);
+                    encoder.set_params(EncoderParams {
+                        lossless_effort,
+                        use_predictor_transform,
+                        ..EncoderParams::default()
+                    });
+                    encoder
+                        .encode(&rgba, width, height, ColorType::Rgba8)
+                        .unwrap();
+
+                    let mut decoder = crate::WebPDecoder::new(std::io::Cursor::new(webp)).unwrap();
+                    let mut decoded = vec![0; decoder.output_buffer_size().unwrap()];
+                    decoder.read_image(&mut decoded).unwrap();
+                    assert_eq!(decoded, rgba, "{width}x{height}, effort {lossless_effort}");
+                }
+            }
+        }
     }
 
     #[test]
