@@ -9,6 +9,7 @@ use color_indexing::{Palette, MAX_PALETTE_SIZE};
 use cross_color::{apply_cross_color_transform, Multipliers};
 use huffman::{huffman_cost, write_huffman_tree};
 use lz77::{parse_lz77, Lz77Params};
+use meta_prefix_codes::{cluster_histograms, for_each_placed_symbol, MetaPrefixParams};
 use predictor::{apply_predictor_transform, ALL_MODES, COMMON_MODES, SELECT_MODE};
 
 mod backward_refs;
@@ -18,6 +19,7 @@ mod cross_color;
 mod entropy;
 mod huffman;
 mod lz77;
+mod meta_prefix_codes;
 mod predictor;
 
 /// Size of the blocks of the predictor transform, in bits: each block of
@@ -62,6 +64,17 @@ impl<W: Write> BitWriter<W> {
         Ok(())
     }
 
+    /// Appends everything written to `other`, which need not end on a byte
+    /// boundary.
+    fn append(&mut self, other: &BitWriter<Vec<u8>>) -> io::Result<()> {
+        for chunk in other.writer.chunks(7) {
+            let mut bytes = [0; 8];
+            bytes[..chunk.len()].copy_from_slice(chunk);
+            self.write_bits(u64::from_le_bytes(bytes), chunk.len() as u8 * 8)?;
+        }
+        self.write_bits(other.buffer, other.nbits)
+    }
+
     fn flush(&mut self) -> io::Result<()> {
         if self.nbits % 8 != 0 {
             self.write_bits(0, 8 - self.nbits % 8)?;
@@ -74,6 +87,21 @@ impl<W: Write> BitWriter<W> {
             self.nbits = 0;
         }
         Ok(())
+    }
+}
+
+impl BitWriter<Vec<u8>> {
+    const fn new() -> Self {
+        Self {
+            writer: Vec::new(),
+            buffer: 0,
+            nbits: 0,
+        }
+    }
+
+    /// Number of bits written so far.
+    fn bit_len(&self) -> usize {
+        self.writer.len() * 8 + usize::from(self.nbits)
     }
 }
 
@@ -198,6 +226,37 @@ impl Histogram {
         let (distance_symbol, distance_extra_bits, _) = prefix_encode(code);
         self.distance[distance_symbol as usize] += 1;
         self.extra_bits += u64::from(length_extra_bits) + u64::from(distance_extra_bits);
+    }
+
+    /// Adds the counts of `other`, which must have the same color cache size.
+    fn add_histogram(&mut self, other: &Self) {
+        for (counts, other_counts) in self.alphabets_mut().into_iter().zip(other.alphabets()) {
+            for (count, &other_count) in counts.iter_mut().zip(other_counts) {
+                *count += other_count;
+            }
+        }
+        self.extra_bits += other.extra_bits;
+    }
+
+    /// The counts of the five alphabets, in the order their codes are written.
+    fn alphabets(&self) -> [&[u32]; 5] {
+        [
+            &self.green,
+            &self.red,
+            &self.blue,
+            &self.alpha,
+            &self.distance,
+        ]
+    }
+
+    fn alphabets_mut(&mut self) -> [&mut [u32]; 5] {
+        [
+            &mut self.green,
+            &mut self.red,
+            &mut self.blue,
+            &mut self.alpha,
+            &mut self.distance,
+        ]
     }
 
     /// Exact size in bits of the five prefix codes and of the symbols and extra
@@ -366,6 +425,20 @@ struct ColorIndexing {
 /// is used without evaluating it, which saves most of the time of the
 /// predictor transform; fewer modes to evaluate save part of it. The color
 /// transform takes about a third of the encoding time.
+///
+/// | effort | meta prefix codes: block size | most blocks | refinements |
+/// |--------|-------------------------------|-------------|-------------|
+/// | 0      | none                          |             |             |
+/// | 1      | 64                            | 2048        | 0           |
+/// | 2      | 32                            | 2048        | 0           |
+/// | 3, 4   | 32                            | 2048        | 2           |
+/// | 5, 6   | 16                            | 2048        | 2           |
+/// | 7, 8   | 16                            | 8192        | 2           |
+/// | 9      | 8                             | 8192        | 2           |
+///
+/// Images with more blocks than the most allowed use larger blocks. Smaller
+/// blocks follow the image more closely, at the cost of clustering more
+/// histograms.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Effort {
     /// LZ77 parsing, tried besides the run-length parsing; `None` for runs only.
@@ -378,6 +451,9 @@ struct Effort {
     predictor_modes: &'static [u8],
     /// Whether to search for a color transform.
     color_transform: bool,
+    /// How to look for meta prefix codes; `None` for a single group of
+    /// prefix codes.
+    meta_prefix_codes: Option<MetaPrefixParams>,
 }
 
 impl Effort {
@@ -424,12 +500,30 @@ impl Effort {
             3 | 4 => (COMMON_MODES, true),
             _ => (ALL_MODES, true),
         };
+        let meta = |block_bits, max_blocks, refinements| {
+            Some(MetaPrefixParams {
+                block_bits,
+                max_blocks,
+                refinements,
+                max_groups: 256,
+            })
+        };
+        let meta_prefix_codes = match lossless_effort {
+            0 => None,
+            1 => meta(6, 2048, 0),
+            2 => meta(5, 2048, 0),
+            3 | 4 => meta(5, 2048, 2),
+            5 | 6 => meta(4, 2048, 2),
+            7 | 8 => meta(4, 8192, 2),
+            _ => meta(3, 8192, 2),
+        };
         Self {
             lz77,
             max_cache_bits,
             color_indexing,
             predictor_modes,
             color_transform,
+            meta_prefix_codes,
         }
     }
 }
@@ -690,16 +784,70 @@ fn write_entropy_coded_image<W: Write>(
         w.write_bits(0, 1)?;
     }
 
-    // meta-huffman codes
-    if is_main_image {
-        w.write_bits(0x0, 1)?;
+    if !is_main_image {
+        // Only the main image may have meta prefix codes.
+        return write_single_group(w, &refs, argb, cache_bits, &histogram);
+    }
+    let Some(params) = effort.meta_prefix_codes else {
+        w.write_bits(0x0, 1)?; // no meta prefix codes
+        return write_single_group(w, &refs, argb, cache_bits, &histogram);
+    };
+    let clusters = cluster_histograms(&refs, argb, width, cache_bits, params);
+    if clusters.histograms.len() == 1 {
+        w.write_bits(0x0, 1)?; // no meta prefix codes
+        return write_single_group(w, &refs, argb, cache_bits, &histogram);
     }
 
-    // compute and write huffman codes
-    let codes = PrefixCodes::write(w, &histogram)?;
+    // Both encodings are written, and the smaller one kept.
+    let mut grouped = BitWriter::new();
+    grouped.write_bits(0x1, 1)?; // meta prefix codes
+    grouped.write_bits(u64::from(clusters.bits - 2), 3)?;
+    // The entropy image stores the group of each block in red (high byte) and
+    // green (low byte); the other channels are left at zero.
+    let entropy_image: Vec<u32> = clusters
+        .block_groups
+        .iter()
+        .map(|&group| u32::from(group) << 8)
+        .collect();
+    write_entropy_coded_image(
+        &mut grouped,
+        &entropy_image,
+        clusters.blocks_x,
+        false,
+        effort,
+    )?;
+    let codes = clusters
+        .histograms
+        .iter()
+        .map(|histogram| PrefixCodes::write(&mut grouped, histogram))
+        .collect::<io::Result<Vec<_>>>()?;
+    let (bits, blocks_x) = (clusters.bits, clusters.blocks_x);
+    for_each_placed_symbol(&refs, argb, width, cache_bits, |x, y, symbol| {
+        let group = clusters.block_groups[(y >> bits) * blocks_x + (x >> bits)];
+        codes[usize::from(group)].write_symbol(&mut grouped, symbol)
+    })?;
 
-    // write image data
-    for_each_symbol(&refs, argb, cache_bits, |symbol| {
+    let mut single = BitWriter::new();
+    single.write_bits(0x0, 1)?; // no meta prefix codes
+    write_single_group(&mut single, &refs, argb, cache_bits, &histogram)?;
+    w.append(if grouped.bit_len() < single.bit_len() {
+        &grouped
+    } else {
+        &single
+    })
+}
+
+/// Writes the prefix codes built from `histogram` and the symbols of `refs`,
+/// with a color cache of `cache_bits` bits.
+fn write_single_group<W: Write>(
+    w: &mut BitWriter<W>,
+    refs: &BackwardRefs,
+    argb: &[u32],
+    cache_bits: u8,
+    histogram: &Histogram,
+) -> io::Result<()> {
+    let codes = PrefixCodes::write(w, histogram)?;
+    for_each_symbol(refs, argb, cache_bits, |symbol| {
         codes.write_symbol(w, symbol)
     })
 }
@@ -768,12 +916,20 @@ mod tests {
                     || (more_modes && pair[0].color_transform <= pair[1].color_transform),
                 "{pair:?}"
             );
+            if let (Some(a), Some(b)) = (pair[0].meta_prefix_codes, pair[1].meta_prefix_codes) {
+                assert!(a.block_bits >= b.block_bits, "{pair:?}");
+                assert!(a.max_blocks <= b.max_blocks, "{pair:?}");
+                assert!(a.refinements <= b.refinements, "{pair:?}");
+            }
         }
+        assert_eq!(settings[0].meta_prefix_codes, None);
+        assert!(settings[1..].iter().all(|s| s.meta_prefix_codes.is_some()));
         assert_eq!(settings[0].color_indexing.direct_up_to, 16);
         assert!(settings[1..]
             .iter()
             .all(|s| s.color_indexing.direct_up_to == 0));
-        // The default keeps the settings the encoder had before the parameter.
+        // The default keeps the settings the encoder had before the parameter,
+        // with meta prefix codes added.
         assert_eq!(
             Effort::new(EncoderParams::default().lossless_effort),
             Effort {
@@ -789,6 +945,12 @@ mod tests {
                 },
                 predictor_modes: ALL_MODES,
                 color_transform: true,
+                meta_prefix_codes: Some(MetaPrefixParams {
+                    block_bits: 4,
+                    max_blocks: 2048,
+                    refinements: 2,
+                    max_groups: 256,
+                }),
             }
         );
     }
@@ -884,6 +1046,103 @@ mod tests {
     #[should_panic(expected = "lossless effort")]
     fn lossless_effort_above_the_maximum_panics() {
         encode_with_effort(MAX_LOSSLESS_EFFORT + 1);
+    }
+
+    #[test]
+    fn append_keeps_unaligned_bits() {
+        let mut next = 0x1234_5678u32;
+        let mut random = move || {
+            next ^= next << 13;
+            next ^= next >> 17;
+            next ^= next << 5;
+            next
+        };
+        // Writes of random lengths, to two writers split at a random point.
+        let writes: Vec<(u64, u8)> = (0..300)
+            .map(|_| {
+                let nbits = (random() % 33) as u8;
+                (u64::from(random()) & ((1 << nbits) - 1), nbits)
+            })
+            .collect();
+        for split in [0, 1, 17, 150, 300] {
+            let mut whole = BitWriter::new();
+            let (mut first, mut second) = (BitWriter::new(), BitWriter::new());
+            for (i, &(bits, nbits)) in writes.iter().enumerate() {
+                whole.write_bits(bits, nbits).unwrap();
+                let part = if i < split { &mut first } else { &mut second };
+                part.write_bits(bits, nbits).unwrap();
+            }
+            first.append(&second).unwrap();
+            assert_eq!(first.bit_len(), whole.bit_len());
+            first.flush().unwrap();
+            whole.flush().unwrap();
+            assert_eq!(first.writer, whole.writer, "split at {split}");
+        }
+    }
+
+    /// An image whose top half is noise in green only and whose bottom half
+    /// is noise in red and blue only.
+    fn two_halves(width: u32, height: u32) -> Vec<u8> {
+        let mut state = 0x9e37_79b9u32;
+        (0..width * height)
+            .flat_map(|pos| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                let [a, b, c, _] = state.to_le_bytes();
+                if pos < width * height / 2 {
+                    [0, a, 0, 255]
+                } else {
+                    [b, 0, c, 255]
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn meta_prefix_codes_shrink_mixed_images() {
+        let (width, height) = (96, 64);
+        let rgba = two_halves(width, height);
+        let argb: Vec<u32> = rgba
+            .chunks_exact(4)
+            .map(|p| u32::from_be_bytes([p[3], p[0], p[1], p[2]]))
+            .collect();
+        let effort = Effort::new(EncoderParams::default().lossless_effort);
+        let mut grouped = BitWriter::new();
+        write_entropy_coded_image(&mut grouped, &argb, width as usize, true, &effort).unwrap();
+        let single_group = Effort {
+            meta_prefix_codes: None,
+            ..effort
+        };
+        let mut single = BitWriter::new();
+        write_entropy_coded_image(&mut single, &argb, width as usize, true, &single_group).unwrap();
+        assert!(grouped.bit_len() < single.bit_len());
+    }
+
+    #[test]
+    fn meta_prefix_codes_roundtrip() {
+        for (width, height) in [(96, 64), (1, 200), (200, 1), (37, 41)] {
+            let rgba = two_halves(width, height);
+            for lossless_effort in 0..=MAX_LOSSLESS_EFFORT {
+                for use_predictor_transform in [false, true] {
+                    let mut webp = Vec::new();
+                    let mut encoder = crate::WebPEncoder::new(&mut webp);
+                    encoder.set_params(EncoderParams {
+                        lossless_effort,
+                        use_predictor_transform,
+                        ..EncoderParams::default()
+                    });
+                    encoder
+                        .encode(&rgba, width, height, ColorType::Rgba8)
+                        .unwrap();
+
+                    let mut decoder = crate::WebPDecoder::new(std::io::Cursor::new(webp)).unwrap();
+                    let mut decoded = vec![0; decoder.output_buffer_size().unwrap()];
+                    decoder.read_image(&mut decoded).unwrap();
+                    assert_eq!(decoded, rgba, "{width}x{height}, effort {lossless_effort}");
+                }
+            }
+        }
     }
 
     #[test]
